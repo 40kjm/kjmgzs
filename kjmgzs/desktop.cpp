@@ -1,7 +1,7 @@
 ﻿#ifndef NOMINMAX
 #define NOMINMAX
 #endif
-// WebView2 多窗口工作台：Gandi 风格窗口 + macOS/鸿蒙融合交互动画 + Windows 原生窗口体系
+// WebView2 主窗口内嵌子窗口工作台：Gandi 深色视觉 + macOS 交通灯 + Windows 原生窗口交互
 #include "desktop.h"
 
 #include <algorithm>
@@ -11,13 +11,14 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <memory>
-#include <sstream>
 #include <string>
 #include <vector>
 
 #include <dwmapi.h>
 #include <gdiplus.h>
+#include <objbase.h>
 #include <objidl.h>
 #include <shlobj.h>
 #include <windowsx.h>
@@ -38,13 +39,21 @@ namespace kjmgzs
         constexpr int kTrafficRadius = 6;
         constexpr int kTrafficGap = 20;
         constexpr int kTrafficStartX = 20;
+        constexpr int kFrameBorder = 1;
+        constexpr int kResizeGrip = 7;
+        constexpr int kCornerRadius = 16;
+        constexpr int kWorkspaceMarginX = 22;
+        constexpr int kWorkspaceTop = 18;
+        constexpr int kDockClearance = 108;   // 主窗口底部 Dock 胶囊高度 + 留白
+        constexpr int kMinChildW = 360;
+        constexpr int kMinChildH = 240;
         constexpr UINT_PTR kAnimTimerId = 41;
         constexpr int kAnimFrameMs = 16;
-        constexpr ULONGLONG kOpenDuration = 280;
-        constexpr ULONGLONG kCloseDuration = 220;
-        constexpr ULONGLONG kMinimizeDuration = 260;
+        constexpr ULONGLONG kOpenDuration = 260;
+        constexpr ULONGLONG kCloseDuration = 200;
+        constexpr ULONGLONG kRestoreDuration = 240;
 
-        const wchar_t* kWindowClassName = L"KJMGZS_WEB_WINDOW_V1";
+        const wchar_t* kWindowClassName = L"KJMGZS_WEB_CHILD_V2";
 
         using Microsoft::WRL::ComPtr;
 
@@ -55,11 +64,11 @@ namespace kjmgzs
         public:
             ULONG STDMETHODCALLTYPE AddRef() override
             {
-                return InterlockedIncrement(&ref_);
+                return static_cast<ULONG>(InterlockedIncrement(&ref_));
             }
             ULONG STDMETHODCALLTYPE Release() override
             {
-                const ULONG count = InterlockedDecrement(&ref_);
+                const ULONG count = static_cast<ULONG>(InterlockedDecrement(&ref_));
                 if (count == 0)
                 {
                     delete this;
@@ -116,14 +125,14 @@ namespace kjmgzs
         class NewWindowHandler : public ComHandler<ICoreWebView2NewWindowRequestedEventHandler>
         {
         public:
-            explicit NewWindowHandler(ICoreWebView2* target) : target_(target) {}
+            explicit NewWindowHandler(ComPtr<ICoreWebView2> target) : target_(std::move(target)) {}
             HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender,
                 ICoreWebView2NewWindowRequestedEventArgs* args) override
             {
                 UNREFERENCED_PARAMETER(sender);
                 if (args != nullptr)
                 {
-                    // 网页内的 target=_blank 统一在本窗口打开，避免弹出额外浏览器窗口。
+                    // 网页内的 target=_blank 统一在本子窗口打开，绝不弹出外部浏览器窗口。
                     LPWSTR uri = nullptr;
                     if (SUCCEEDED(args->get_Uri(&uri)) && uri != nullptr && target_ != nullptr)
                     {
@@ -135,32 +144,40 @@ namespace kjmgzs
                 return S_OK;
             }
         private:
-            ICoreWebView2* target_ = nullptr;
+            ComPtr<ICoreWebView2> target_;
         };
 
         struct WebWindow
         {
             int index = -1;
             HWND hwnd = nullptr;
+            UINT64 generation = 0;
             ComPtr<ICoreWebView2Controller> controller;
             ComPtr<ICoreWebView2> webview;
             EventRegistrationToken newWindowToken = {};
             bool open = false;
             bool minimized = false;
             bool visible = false;
+            bool maximized = false;
+            bool active = false;
+            bool loadError = false;
             int hoverTraffic = -1;
             int pressedTraffic = -1;
-            bool active = false;
+            RECT rect = {};          // 主窗口客户区坐标
             RECT restoreRect = {};
-            POINT anchor = {};
+            POINT anchor = {};       // Dock 图标中心，主窗口客户区坐标
+
+            enum class DragMode { None, Move, Left, Right, Top, Bottom,
+                TopLeft, TopRight, BottomLeft, BottomRight };
+            DragMode drag = DragMode::None;
+            POINT dragStartParent = {};
+            RECT dragStartRect = {};
 
             enum class AnimKind { None, Open, Close, Minimize, Restore };
             AnimKind anim = AnimKind::None;
             ULONGLONG animStart = 0;
             RECT animFrom = {};
             RECT animTo = {};
-            POINT animDock = {};
-            BYTE animAlpha = 255;
         };
 
         // ---------------- 极简 UTF-8 JSON 解析（仅用于 windows.json） ----------------
@@ -304,7 +321,6 @@ namespace kjmgzs
                 if (*p_ == '"') { ParseString(); return; }
                 if (*p_ == '{' || *p_ == '[')
                 {
-                    const char close = (*p_ == '{') ? '}' : ']';
                     ++p_;
                     int depth = 1;
                     while (p_ < end_ && depth > 0)
@@ -314,7 +330,6 @@ namespace kjmgzs
                         else if (*p_ == '}' || *p_ == ']') --depth;
                         ++p_;
                     }
-                    UNREFERENCED_PARAMETER(close);
                     return;
                 }
                 while (p_ < end_ && *p_ != ',' && *p_ != '}' && *p_ != ']') ++p_;
@@ -365,17 +380,6 @@ namespace kjmgzs
             }
         };
 
-        std::string WideToUtf8(const std::wstring& wide)
-        {
-            if (wide.empty()) return {};
-            const int size = WideCharToMultiByte(CP_UTF8, 0, wide.data(),
-                static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
-            std::string out(static_cast<size_t>(size), '\0');
-            WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()),
-                out.data(), size, nullptr, nullptr);
-            return out;
-        }
-
         std::wstring GetModuleDir()
         {
             wchar_t path[MAX_PATH] = {};
@@ -407,7 +411,6 @@ namespace kjmgzs
                 { L"lab", L"实验室", L"", L"#ffc46b", L"验", L"效果预览与交互测试" }
             };
 
-            // exe 同目录 windows.json 可覆盖默认清单与窗口尺寸。
             const std::wstring configPath = GetModuleDir() + L"windows.json";
             std::ifstream file(configPath, std::ios::binary);
             if (file)
@@ -470,8 +473,7 @@ namespace kjmgzs
                 L"<div class=\"card\"><div style=\"margin-bottom:8px\">这个窗口是 <b>WebView2</b> 内嵌网页，支持现代浏览器全部能力。</div>"
                 L"<div>要换成真实网页，在 exe 同目录的 <code>windows.json</code> 中把 <b>items["
                 + std::to_wstring(index) + L"].url</b> 改为目标地址即可，无需重新编译。</div>"
-                L"<div style=\"margin-top:10px;color:#959cab;font-size:12.5px\">当前标识：<code>" + id
-                + L"</code> · 交通灯按钮与 macOS 一致，窗口边框/缩放/任务栏按 Windows 行为。</div></div>"
+                L"<div style=\"margin-top:10px;color:#959cab;font-size:12.5px\">窗口完全限定在主窗口内部；交通灯按钮与 macOS 一致，拖拽/缩放按 Windows 习惯。</div></div>"
                 L"<div class=\"hint\">关闭窗口后再次点击 Dock 图标可重新打开</div></div></body></html>";
             return html;
         }
@@ -525,76 +527,150 @@ namespace kjmgzs
                 lerp(from.right, to.right), lerp(from.bottom, to.bottom) };
         }
 
-        void ApplyWindowRect(HWND hwnd, const RECT& rect, BYTE alpha)
+        // 主窗口客户区内，网页子窗口允许活动的范围（避开主窗口标题栏和底部 Dock）。
+        RECT WorkspaceRect(HWND mainWindow)
         {
-            SetWindowPos(hwnd, nullptr, rect.left, rect.top,
-                rect.right - rect.left, rect.bottom - rect.top,
-                SWP_NOZORDER | SWP_NOACTIVATE);
-            // 动画期间用分层透明度实现淡入淡出；结束后恢复普通窗口属性。
-            if (alpha < 255)
+            RECT client{};
+            GetClientRect(mainWindow, &client);
+            const int cw = static_cast<int>(client.right);
+            const int ch = static_cast<int>(client.bottom);
+            const int left = (std::min)(kWorkspaceMarginX, cw / 4);
+            const int top = (std::min)(kCaptionHeight + kWorkspaceTop, ch / 4);
+            int right = (std::max)(left + 80, cw - kWorkspaceMarginX);
+            int bottom = (std::max)(top + 80, ch - kDockClearance);
+            right = (std::min)(right, cw);
+            bottom = (std::min)(bottom, ch);
+            return RECT{ left, top, right, bottom };
+        }
+
+        RECT ClampToWorkspace(const RECT& r, const RECT& ws)
+        {
+            const int w = (std::max)(1, (std::min)(static_cast<int>(r.right - r.left),
+                static_cast<int>(ws.right - ws.left)));
+            const int h = (std::max)(1, (std::min)(static_cast<int>(r.bottom - r.top),
+                static_cast<int>(ws.bottom - ws.top)));
+            const int left = (std::max)(static_cast<int>(ws.left),
+                (std::min)(static_cast<int>(r.left), static_cast<int>(ws.right) - w));
+            const int top = (std::max)(static_cast<int>(ws.top),
+                (std::min)(static_cast<int>(r.top), static_cast<int>(ws.bottom) - h));
+            return RECT{ left, top, left + w, top + h };
+        }
+
+        void UpdateChildRegion(WebWindow& win, const RECT& r)
+        {
+            const int w = (std::max)(1, static_cast<int>(r.right - r.left));
+            const int h = (std::max)(1, static_cast<int>(r.bottom - r.top));
+            HRGN region = CreateRoundRectRgn(0, 0, w + 1, h + 1,
+                kCornerRadius * 2, kCornerRadius * 2);
+            if (region != nullptr)
             {
-                const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                if ((exStyle & WS_EX_LAYERED) == 0)
-                {
-                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, exStyle | WS_EX_LAYERED);
-                }
-                SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
-            }
-            else
-            {
-                const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                if ((exStyle & WS_EX_LAYERED) != 0)
-                {
-                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, exStyle & ~WS_EX_LAYERED);
-                }
+                SetWindowRgn(win.hwnd, region, TRUE);
             }
         }
 
         void SetWebBounds(WebWindow& win)
         {
-            if (!win.controller) return;
+            if (!win.controller || win.hwnd == nullptr) return;
             RECT client{};
             GetClientRect(win.hwnd, &client);
-            const int h = (std::max)(0, static_cast<int>(client.bottom - kCaptionHeight));
-            const RECT bounds{ 0, kCaptionHeight, client.right, kCaptionHeight + h };
+            const int w = (std::max)(0, static_cast<int>(client.right) - kFrameBorder * 2);
+            const int h = (std::max)(0, static_cast<int>(client.bottom) - kCaptionHeight - kFrameBorder);
+            const RECT bounds{ kFrameBorder, kCaptionHeight,
+                kFrameBorder + w, kCaptionHeight + h };
             win.controller->put_Bounds(bounds);
         }
 
-        void DrawWindowCaption(WebWindow& win)
+        void ApplyChildRect(WebWindow& win, const RECT& r)
         {
+            win.rect = r;
+            SetWindowPos(win.hwnd, nullptr, r.left, r.top,
+                r.right - r.left, r.bottom - r.top,
+                SWP_NOZORDER | SWP_NOACTIVATE);
+            UpdateChildRegion(win, r);
+            SetWebBounds(win);
+        }
+
+        int HitTraffic(const POINT& pt)
+        {
+            if (pt.y < 0 || pt.y >= kCaptionHeight) return -1;
+            for (int i = 0; i < 3; ++i)
+            {
+                const int cx = kTrafficStartX + i * kTrafficGap;
+                const int cy = kCaptionHeight / 2;
+                const int dx = pt.x - cx;
+                const int dy = pt.y - cy;
+                if (dx * dx + dy * dy <= (kTrafficRadius + 4) * (kTrafficRadius + 4))
+                {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        WebWindow::DragMode HitDragZone(const POINT& pt, int w, int h)
+        {
+            if (pt.y >= 0 && pt.y < kCaptionHeight)
+            {
+                return WebWindow::DragMode::Move;
+            }
+            const bool left = pt.x >= 0 && pt.x <= kResizeGrip;
+            const bool right = pt.x >= w - kResizeGrip && pt.x < w;
+            const bool top = pt.y >= 0 && pt.y <= kResizeGrip;
+            const bool bottom = pt.y >= h - kResizeGrip && pt.y < h;
+            if (left && top) return WebWindow::DragMode::TopLeft;
+            if (right && top) return WebWindow::DragMode::TopRight;
+            if (left && bottom) return WebWindow::DragMode::BottomLeft;
+            if (right && bottom) return WebWindow::DragMode::BottomRight;
+            if (left) return WebWindow::DragMode::Left;
+            if (right) return WebWindow::DragMode::Right;
+            if (top) return WebWindow::DragMode::Top;
+            if (bottom) return WebWindow::DragMode::Bottom;
+            return WebWindow::DragMode::None;
+        }
+
+        void DrawChildFrame(WebWindow& win, HDC hdc)
+        {
+            if (win.hwnd == nullptr) return;
             RECT client{};
             GetClientRect(win.hwnd, &client);
             const int width = client.right;
-            if (width <= 0) return;
+            const int height = client.bottom;
+            if (width <= 0 || height <= 0) return;
 
-            HDC dc = GetDC(win.hwnd);
-            if (dc == nullptr) return;
-            const HDC buffer = CreateCompatibleDC(dc);
-            const HBITMAP bitmap = CreateCompatibleBitmap(dc, width, kCaptionHeight);
-            const HGDIOBJ old = buffer != nullptr && bitmap != nullptr
-                ? SelectObject(buffer, bitmap) : nullptr;
-            const bool ok = buffer != nullptr && bitmap != nullptr && old != nullptr && old != HGDI_ERROR;
-            HDC paintDc = ok ? buffer : dc;
-
-            HBRUSH back = CreateSolidBrush(RGB(16, 19, 26));
-            const RECT captionRect{ 0, 0, width, kCaptionHeight };
-            FillRect(paintDc, &captionRect, back);
-            DeleteObject(back);
-
-            Gdiplus::Graphics g(paintDc);
+            Gdiplus::Graphics g(hdc);
             g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
             g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
 
+            Gdiplus::SolidBrush back(Gdiplus::Color(255, win.active ? 17 : 13,
+                win.active ? 21 : 16, win.active ? 30 : 22));
+            g.FillRectangle(&back, 0.0f, 0.0f,
+                static_cast<Gdiplus::REAL>(width), static_cast<Gdiplus::REAL>(kCaptionHeight));
+
+            Gdiplus::GraphicsPath framePath;
+            BuildRoundRect(framePath,
+                Gdiplus::RectF(0.5f, 0.5f, width - 1.0f, height - 1.0f),
+                static_cast<float>(kCornerRadius));
+            Gdiplus::Pen framePen(Gdiplus::Color(win.active ? 72 : 36, 255, 255, 255), 1.0f);
+            g.DrawPath(&framePen, &framePath);
+
+            const DesktopConfig& cfg = DesktopHost::Instance().Config();
+            Gdiplus::Color accent = Gdiplus::Color(255, 18, 232, 224);
+            std::wstring title;
+            if (win.index >= 0 && win.index < static_cast<int>(cfg.items.size()))
+            {
+                accent = ParseAccent(cfg.items[win.index].accent);
+                title = cfg.items[win.index].title;
+            }
             if (win.active)
             {
-                Gdiplus::Pen edge(Gdiplus::Color(150, 18, 232, 224), 1.0f);
+                Gdiplus::Pen edge(accent, 1.0f);
                 g.DrawLine(&edge, width * 0.18f, 0.5f, width * 0.82f, 0.5f);
             }
-            Gdiplus::Pen divider(Gdiplus::Color(255, 255, 255, 20), 1.0f);
-            g.DrawLine(&divider, 0.0f, kCaptionHeight - 0.5f, static_cast<Gdiplus::REAL>(width),
-                kCaptionHeight - 0.5f);
+            Gdiplus::Pen divider(Gdiplus::Color(28, 255, 255, 255), 1.0f);
+            g.DrawLine(&divider, 0.0f, kCaptionHeight - 0.5f,
+                static_cast<Gdiplus::REAL>(width), kCaptionHeight - 0.5f);
 
-            // macOS 交通灯（红/黄/绿），悬停显示符号；非激活时整体变灰。
+            // macOS 交通灯：红关闭 / 黄收起到 Dock / 绿在主窗口内最大化还原
             const Gdiplus::Color colors[3] =
             {
                 Gdiplus::Color(255, 255, 95, 87),
@@ -605,15 +681,11 @@ namespace kjmgzs
             {
                 const float cx = static_cast<float>(kTrafficStartX + i * kTrafficGap);
                 const float cy = static_cast<float>(kCaptionHeight / 2);
-                Gdiplus::Color fill = colors[i];
-                if (!win.active)
-                {
-                    fill = Gdiplus::Color(255, 92, 98, 108);
-                }
-                else if (win.hoverTraffic == i || win.pressedTraffic == i)
+                Gdiplus::Color fill = win.active ? colors[i] : Gdiplus::Color(255, 92, 98, 108);
+                if (win.active && (win.hoverTraffic == i || win.pressedTraffic == i))
                 {
                     fill = Gdiplus::Color(255,
-                        (std::min)(255, fill.GetR() + (i == 0 ? 10 : 12)),
+                        (std::min)(255, fill.GetR() + 12),
                         (std::min)(255, fill.GetG() + 12),
                         (std::min)(255, fill.GetB() + 12));
                 }
@@ -642,7 +714,6 @@ namespace kjmgzs
                 }
             }
 
-            // 居中标题
             Gdiplus::FontFamily family(L"Microsoft YaHei UI");
             Gdiplus::Font font(&family, 12.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
             Gdiplus::SolidBrush textBrush(Gdiplus::Color(win.active ? 225 : 130, 215, 222, 232));
@@ -650,38 +721,25 @@ namespace kjmgzs
             format.SetAlignment(Gdiplus::StringAlignmentCenter);
             format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
             format.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
-            const DesktopHost& host = DesktopHost::Instance();
-            const std::wstring title = host.Config().items[win.index].title;
             g.DrawString(title.c_str(), static_cast<int>(title.size()), &font,
                 Gdiplus::RectF(80.0f, 0.0f, static_cast<Gdiplus::REAL>(width - 160),
                     static_cast<Gdiplus::REAL>(kCaptionHeight)), &format, &textBrush);
 
-            if (ok)
+            if (win.loadError && win.controller == nullptr)
             {
-                g.Flush(Gdiplus::FlushIntentionSync);
-                BitBlt(dc, 0, 0, width, kCaptionHeight, buffer, 0, 0, SRCCOPY);
-                SelectObject(buffer, old);
+                Gdiplus::FontFamily msgFamily(L"Microsoft YaHei UI");
+                Gdiplus::Font msgFont(&msgFamily, 14.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+                Gdiplus::SolidBrush msgBrush(Gdiplus::Color(220, 190, 200, 215));
+                Gdiplus::StringFormat msgFormat;
+                msgFormat.SetAlignment(Gdiplus::StringAlignmentCenter);
+                msgFormat.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+                const std::wstring msg = L"WebView2 运行时不可用，无法加载内嵌网页";
+                g.DrawString(msg.c_str(), static_cast<int>(msg.size()), &msgFont,
+                    Gdiplus::RectF(16.0f, static_cast<Gdiplus::REAL>(kCaptionHeight),
+                        static_cast<Gdiplus::REAL>(width - 32),
+                        static_cast<Gdiplus::REAL>(height - kCaptionHeight)),
+                    &msgFormat, &msgBrush);
             }
-            if (bitmap != nullptr) DeleteObject(bitmap);
-            if (buffer != nullptr) DeleteDC(buffer);
-            ReleaseDC(win.hwnd, dc);
-        }
-
-        int HitTraffic(const POINT& pt)
-        {
-            if (pt.y < 0 || pt.y >= kCaptionHeight) return -1;
-            for (int i = 0; i < 3; ++i)
-            {
-                const int cx = kTrafficStartX + i * kTrafficGap;
-                const int cy = kCaptionHeight / 2;
-                const int dx = pt.x - cx;
-                const int dy = pt.y - cy;
-                if (dx * dx + dy * dy <= (kTrafficRadius + 4) * (kTrafficRadius + 4))
-                {
-                    return i;
-                }
-            }
-            return -1;
         }
 
         LRESULT CALLBACK WebWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
@@ -689,53 +747,73 @@ namespace kjmgzs
             WebWindow* win = reinterpret_cast<WebWindow*>(
                 GetWindowLongPtrW(hwnd, GWLP_USERDATA));
             if (win == nullptr) return DefWindowProc(hwnd, message, wParam, lParam);
+            const HWND parent = GetParent(hwnd);
 
             switch (message)
             {
             case WM_NCHITTEST:
-            {
-                POINT screen{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-                POINT pt = screen;
-                ScreenToClient(hwnd, &pt);
-                if (pt.y >= 0 && pt.y < kCaptionHeight)
-                {
-                    return HitTraffic(pt) >= 0 ? HTCLIENT : HTCAPTION;
-                }
-                return DefWindowProc(hwnd, message, wParam, lParam);
-            }
-            case WM_NCLBUTTONDBLCLK:
-                if (wParam == HTCAPTION)
-                {
-                    if (IsZoomed(hwnd))
-                    {
-                        SetWindowPos(hwnd, nullptr, win->restoreRect.left, win->restoreRect.top,
-                            win->restoreRect.right - win->restoreRect.left,
-                            win->restoreRect.bottom - win->restoreRect.top,
-                            SWP_NOZORDER | SWP_NOACTIVATE);
-                    }
-                    else
-                    {
-                        GetWindowRect(hwnd, &win->restoreRect);
-                        MONITORINFO mi{ sizeof(mi) };
-                        GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi);
-                        const RECT& work = mi.rcWork;
-                        SetWindowPos(hwnd, nullptr, work.left, work.top,
-                            work.right - work.left, work.bottom - work.top,
-                            SWP_NOZORDER | SWP_NOACTIVATE);
-                    }
-                    SetWebBounds(*win);
-                    DrawWindowCaption(*win);
-                    return 0;
-                }
-                break;
+                // 拖拽与缩放全部由客户区自绘命中逻辑处理，避免系统非客户区把窗口拖出主窗口。
+                return HTCLIENT;
             case WM_MOUSEMOVE:
             {
-                POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+                TRACKMOUSEEVENT tracking{ sizeof(tracking), TME_LEAVE, hwnd, 0 };
+                TrackMouseEvent(&tracking);
+
+                if (win->drag != WebWindow::DragMode::None && GetCapture() == hwnd)
+                {
+                    POINT parentPt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+                    ClientToScreen(hwnd, &parentPt);
+                    ScreenToClient(parent, &parentPt);
+                    const int dx = parentPt.x - win->dragStartParent.x;
+                    const int dy = parentPt.y - win->dragStartParent.y;
+                    RECT r = win->dragStartRect;
+                    switch (win->drag)
+                    {
+                    case WebWindow::DragMode::Move:
+                        OffsetRect(&r, dx, dy);
+                        break;
+                    case WebWindow::DragMode::Left: r.left += dx; break;
+                    case WebWindow::DragMode::Right: r.right += dx; break;
+                    case WebWindow::DragMode::Top: r.top += dy; break;
+                    case WebWindow::DragMode::Bottom: r.bottom += dy; break;
+                    case WebWindow::DragMode::TopLeft: r.left += dx; r.top += dy; break;
+                    case WebWindow::DragMode::TopRight: r.right += dx; r.top += dy; break;
+                    case WebWindow::DragMode::BottomLeft: r.left += dx; r.bottom += dy; break;
+                    case WebWindow::DragMode::BottomRight: r.right += dx; r.bottom += dy; break;
+                    default: break;
+                    }
+                    const RECT ws = WorkspaceRect(parent);
+                    const int minW = (std::min)(kMinChildW,
+                        static_cast<int>(ws.right - ws.left));
+                    const int minH = (std::min)(kMinChildH,
+                        static_cast<int>(ws.bottom - ws.top));
+                    if (r.right - r.left < minW)
+                    {
+                        if (win->drag == WebWindow::DragMode::Left ||
+                            win->drag == WebWindow::DragMode::TopLeft ||
+                            win->drag == WebWindow::DragMode::BottomLeft)
+                            r.left = r.right - minW;
+                        else r.right = r.left + minW;
+                    }
+                    if (r.bottom - r.top < minH)
+                    {
+                        if (win->drag == WebWindow::DragMode::Top ||
+                            win->drag == WebWindow::DragMode::TopLeft ||
+                            win->drag == WebWindow::DragMode::TopRight)
+                            r.top = r.bottom - minH;
+                        else r.bottom = r.top + minH;
+                    }
+                    win->maximized = false;
+                    ApplyChildRect(*win, ClampToWorkspace(r, ws));
+                    return 0;
+                }
+
+                const POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
                 const int hover = HitTraffic(pt);
                 if (hover != win->hoverTraffic)
                 {
                     win->hoverTraffic = hover;
-                    DrawWindowCaption(*win);
+                    InvalidateRect(hwnd, nullptr, FALSE);
                 }
                 return 0;
             }
@@ -743,30 +821,65 @@ namespace kjmgzs
                 if (win->hoverTraffic != -1)
                 {
                     win->hoverTraffic = -1;
-                    DrawWindowCaption(*win);
+                    InvalidateRect(hwnd, nullptr, FALSE);
                 }
                 return 0;
             case WM_LBUTTONDOWN:
             {
-                POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+                DesktopHost::Instance().BringToFront(win->index);
+                const POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
                 const int hit = HitTraffic(pt);
                 if (hit >= 0)
                 {
                     win->pressedTraffic = hit;
                     SetCapture(hwnd);
-                    DrawWindowCaption(*win);
+                    InvalidateRect(hwnd, nullptr, FALSE);
                     return 0;
+                }
+                RECT client{};
+                GetClientRect(hwnd, &client);
+                const auto mode = HitDragZone(pt, client.right, client.bottom);
+                if (mode != WebWindow::DragMode::None)
+                {
+                    POINT parentPt = pt;
+                    ClientToScreen(hwnd, &parentPt);
+                    ScreenToClient(parent, &parentPt);
+                    win->drag = mode;
+                    win->dragStartParent = parentPt;
+                    win->dragStartRect = win->rect;
+                    SetCapture(hwnd);
+                }
+                return 0;
+            }
+            case WM_LBUTTONDBLCLK:
+            {
+                const POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+                if (HitTraffic(pt) < 0 && pt.y >= 0 && pt.y < kCaptionHeight)
+                {
+                    const RECT ws = WorkspaceRect(parent);
+                    if (win->maximized)
+                    {
+                        win->maximized = false;
+                        ApplyChildRect(*win, ClampToWorkspace(win->restoreRect, ws));
+                    }
+                    else
+                    {
+                        win->restoreRect = win->rect;
+                        win->maximized = true;
+                        ApplyChildRect(*win, ws);
+                    }
                 }
                 return 0;
             }
             case WM_LBUTTONUP:
             {
-                POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+                const POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
                 const int hit = HitTraffic(pt);
                 const int pressed = win->pressedTraffic;
                 win->pressedTraffic = -1;
+                win->drag = WebWindow::DragMode::None;
                 if (GetCapture() == hwnd) ReleaseCapture();
-                DrawWindowCaption(*win);
+                InvalidateRect(hwnd, nullptr, FALSE);
                 if (pressed >= 0 && hit == pressed)
                 {
                     if (pressed == 0)
@@ -775,25 +888,29 @@ namespace kjmgzs
                     }
                     else if (pressed == 1)
                     {
-                        ShowWindow(hwnd, SW_MINIMIZE);
+                        // 收起到 Dock，不产生系统任务栏窗口。
+                        win->anim = WebWindow::AnimKind::Minimize;
+                        win->animStart = GetTickCount64();
+                        win->animFrom = win->rect;
+                        win->animTo = RECT{ win->anchor.x - 22, win->anchor.y - 22,
+                            win->anchor.x + 22, win->anchor.y + 22 };
+                        if (win->controller) win->controller->put_IsVisible(FALSE);
+                        SetTimer(hwnd, kAnimTimerId, kAnimFrameMs, nullptr);
                     }
                     else
                     {
-                        PostMessageW(hwnd, WM_NCLBUTTONDBLCLK, HTCAPTION, lParam);
+                        PostMessageW(hwnd, WM_LBUTTONDBLCLK, 0,
+                            MAKELPARAM(pt.x, pt.y));
                     }
                 }
                 return 0;
             }
             case WM_ACTIVATE:
                 win->active = (LOWORD(wParam) != WA_INACTIVE);
-                DrawWindowCaption(*win);
+                InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             case WM_SIZE:
-                if (wParam == SIZE_RESTORED)
-                {
-                    win->minimized = false;
-                    win->visible = true;
-                }
+                UpdateChildRegion(*win, win->rect);
                 if (win->anim == WebWindow::AnimKind::None)
                 {
                     SetWebBounds(*win);
@@ -803,7 +920,7 @@ namespace kjmgzs
             {
                 PAINTSTRUCT ps;
                 BeginPaint(hwnd, &ps);
-                DrawWindowCaption(*win);
+                DrawChildFrame(*win, ps.hdc);
                 EndPaint(hwnd, &ps);
                 return 0;
             }
@@ -816,18 +933,17 @@ namespace kjmgzs
                     const auto kind = win->anim;
                     ULONGLONG duration = kOpenDuration;
                     if (kind == WebWindow::AnimKind::Close) duration = kCloseDuration;
-                    else if (kind == WebWindow::AnimKind::Minimize || kind == WebWindow::AnimKind::Restore)
-                        duration = kMinimizeDuration;
+                    else if (kind == WebWindow::AnimKind::Minimize ||
+                        kind == WebWindow::AnimKind::Restore) duration = kRestoreDuration;
                     const double raw = duration == 0 ? 1.0 :
                         (std::min)(1.0, static_cast<double>(elapsed) / static_cast<double>(duration));
-                    const double eased = (kind == WebWindow::AnimKind::Open)
+                    const double eased = (kind == WebWindow::AnimKind::Open ||
+                        kind == WebWindow::AnimKind::Restore)
                         ? EaseOutBack(raw) : EaseOutCubic(raw);
-                    const BYTE alpha = static_cast<BYTE>(std::lround(255.0 * EaseOutCubic(raw)));
-                    RECT target = LerpRect(win->animFrom, win->animTo, eased);
-                    ApplyWindowRect(hwnd, target,
-                        kind == WebWindow::AnimKind::Close ||
-                        kind == WebWindow::AnimKind::Minimize
-                            ? static_cast<BYTE>(255 - alpha) : alpha);
+                    const RECT ws = WorkspaceRect(parent);
+                    const RECT target = ClampToWorkspace(
+                        LerpRect(win->animFrom, win->animTo, eased), ws);
+                    ApplyChildRect(*win, target);
                     if (raw >= 1.0)
                     {
                         KillTimer(hwnd, kAnimTimerId);
@@ -838,23 +954,18 @@ namespace kjmgzs
                         }
                         else if (kind == WebWindow::AnimKind::Minimize)
                         {
-                            if (win->controller) win->controller->put_IsVisible(FALSE);
-                            win->visible = false;
                             win->minimized = true;
-                            ShowWindow(hwnd, SW_MINIMIZE);
+                            win->visible = false;
+                            ShowWindow(hwnd, SW_HIDE);
                         }
                         else
                         {
-                            ApplyWindowRect(hwnd, win->animTo, 255);
+                            ApplyChildRect(*win, ClampToWorkspace(win->animTo, ws));
                             win->visible = true;
                             win->minimized = false;
-                            if (win->controller)
-                            {
-                                SetWebBounds(*win);
-                                win->controller->put_IsVisible(TRUE);
-                            }
+                            if (win->controller) win->controller->put_IsVisible(TRUE);
                         }
-                        DrawWindowCaption(*win);
+                        InvalidateRect(parent, nullptr, FALSE);
                     }
                     return 0;
                 }
@@ -864,10 +975,9 @@ namespace kjmgzs
                 {
                     win->anim = WebWindow::AnimKind::Close;
                     win->animStart = GetTickCount64();
-                    GetWindowRect(hwnd, &win->animFrom);
-                    win->animTo = RECT{ win->anchor.x - 26, win->anchor.y - 26,
-                        win->anchor.x + 26, win->anchor.y + 26 };
-                    win->animDock = win->anchor;
+                    win->animFrom = win->rect;
+                    win->animTo = RECT{ win->anchor.x - 22, win->anchor.y - 22,
+                        win->anchor.x + 22, win->anchor.y + 22 };
                     if (win->controller) win->controller->put_IsVisible(FALSE);
                     SetTimer(hwnd, kAnimTimerId, kAnimFrameMs, nullptr);
                 }
@@ -882,20 +992,30 @@ namespace kjmgzs
                 win->controller.Reset();
                 win->webview.Reset();
                 win->hwnd = nullptr;
+                ++win->generation;
                 win->open = false;
                 win->visible = false;
                 win->minimized = false;
+                win->maximized = false;
+                win->active = false;
+                win->loadError = false;
                 win->anim = WebWindow::AnimKind::None;
+                win->drag = WebWindow::DragMode::None;
+                InvalidateRect(parent, nullptr, FALSE);
                 return 0;
             default:
                 break;
             }
             return DefWindowProc(hwnd, message, wParam, lParam);
         }
+
+        // Initialize 之前的远程清单暂存，避免后端下发的 windows.json 被忽略。
+        DesktopConfig g_pendingRemoteConfig;
+        bool g_hasPendingRemoteConfig = false;
     }
 
     // ---------------- DesktopHost::Impl ----------------
-    struct DesktopHost::Impl
+    struct DesktopHost::Impl : std::enable_shared_from_this<Impl>
     {
         HINSTANCE instance = nullptr;
         HWND mainWindow = nullptr;
@@ -906,26 +1026,51 @@ namespace kjmgzs
         std::vector<int> pending;
         bool initialized = false;
         bool hasLocalConfig = false;
+        bool envCreating = false;
+        bool shuttingDown = false;
+        bool comInitialized = false;
         int cascade = 0;
 
         void CreateEnv()
         {
+            if (envCreating || environment || shuttingDown) return;
+            envCreating = true;
             const std::wstring userData = GetLocalAppDataDir() + L"\\kjmgzs\\webview2";
             CreateDirectoryW((GetLocalAppDataDir() + L"\\kjmgzs").c_str(), nullptr);
             CreateDirectoryW(userData.c_str(), nullptr);
 
+            std::weak_ptr<Impl> weak = shared_from_this();
             auto* handler = new EnvCreatedHandler(
-                [this](HRESULT hr, ICoreWebView2Environment* env)
+                [weak](HRESULT hr, ICoreWebView2Environment* env)
                 {
+                    auto self = weak.lock();
+                    if (!self || self->shuttingDown) return;
+                    self->envCreating = false;
+                    const std::vector<int> toOpen = std::move(self->pending);
+                    self->pending.clear();
                     if (SUCCEEDED(hr) && env != nullptr)
                     {
-                        environment = env;
-                        envRef = env;
-                        for (int idx : pending)
+                        self->environment = env;
+                        self->envRef = env;
+                        for (int idx : toOpen)
                         {
-                            OpenWindow(idx, windows[idx]->anchor);
+                            if (idx >= 0 && idx < static_cast<int>(self->windows.size()))
+                            {
+                                self->OpenWindow(idx, self->windows[idx]->anchor);
+                            }
                         }
-                        pending.clear();
+                    }
+                    else
+                    {
+                        for (int idx : toOpen)
+                        {
+                            if (idx >= 0 && idx < static_cast<int>(self->windows.size()))
+                            {
+                                WebWindow& win = *self->windows[idx];
+                                win.loadError = true;
+                                if (win.hwnd != nullptr) InvalidateRect(win.hwnd, nullptr, FALSE);
+                            }
+                        }
                     }
                 });
             const HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(
@@ -933,57 +1078,72 @@ namespace kjmgzs
             handler->Release();
             if (FAILED(hr))
             {
+                envCreating = false;
                 environment.Reset();
             }
         }
 
         RECT TargetRect(int index)
         {
-            MONITORINFO mi{ sizeof(mi) };
-            HMONITOR monitor = mainWindow != nullptr
-                ? MonitorFromWindow(mainWindow, MONITOR_DEFAULTTONEAREST)
-                : MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
-            GetMonitorInfoW(monitor, &mi);
-            const RECT& work = mi.rcWork;
-            const int width = (std::min)(config.windowWidth, static_cast<int>(work.right - work.left - 60));
-            const int height = (std::min)(config.windowHeight, static_cast<int>(work.bottom - work.top - 130));
-            int left = static_cast<int>(work.left + (work.right - work.left - width) / 2);
-            int top = static_cast<int>(work.top + (work.bottom - work.top - height) / 2 - 20);
-            const int offset = (cascade++ % 6) * 28;
-            left += offset - 60;
-            top += offset - 40;
-            left = (std::max)(static_cast<int>(work.left + 12), (std::min)(left, static_cast<int>(work.right - width - 12)));
-            top = (std::max)(static_cast<int>(work.top + 12), (std::min)(top, static_cast<int>(work.bottom - height - 78)));
-            return RECT{ left, top, left + width, top + height };
+            UNREFERENCED_PARAMETER(index);
+            const RECT ws = WorkspaceRect(mainWindow);
+            const int availW = ws.right - ws.left;
+            const int availH = ws.bottom - ws.top;
+            int width = (std::min)(config.windowWidth, availW);
+            int height = (std::min)(config.windowHeight, availH);
+            width = (std::max)(width, (std::min)(kMinChildW, availW));
+            height = (std::max)(height, (std::min)(kMinChildH, availH));
+            int left = ws.left + (availW - width) / 2;
+            int top = ws.top + (availH - height) / 2;
+            const int offset = (cascade++ % 6) * 22;
+            left += offset - 55;
+            top += offset - 44;
+            return ClampToWorkspace(RECT{ left, top, left + width, top + height }, ws);
+        }
+
+        void BringToFront(int index)
+        {
+            if (index < 0 || index >= static_cast<int>(windows.size())) return;
+            for (auto& w : windows)
+            {
+                if (w->active)
+                {
+                    w->active = false;
+                    if (w->hwnd != nullptr) InvalidateRect(w->hwnd, nullptr, FALSE);
+                }
+            }
+            WebWindow& win = *windows[index];
+            win.active = true;
+            if (win.hwnd != nullptr)
+            {
+                SetWindowPos(win.hwnd, HWND_TOP, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                InvalidateRect(win.hwnd, nullptr, FALSE);
+            }
         }
 
         void OpenWindow(int index, POINT dockIconCenter)
         {
-            if (index < 0 || index >= static_cast<int>(windows.size())) return;
+            if (index < 0 || index >= static_cast<int>(windows.size()) ||
+                mainWindow == nullptr || shuttingDown) return;
             WebWindow& win = *windows[index];
             win.anchor = dockIconCenter;
 
             if (win.open && win.hwnd != nullptr)
             {
+                BringToFront(index);
                 if (win.minimized)
                 {
                     win.anim = WebWindow::AnimKind::Restore;
                     win.animStart = GetTickCount64();
-                    win.animFrom = RECT{ dockIconCenter.x - 28, dockIconCenter.y - 28,
-                        dockIconCenter.x + 28, dockIconCenter.y + 28 };
-                    win.animTo = win.restoreRect;
-                    ShowWindow(win.hwnd, SW_RESTORE);
+                    win.animFrom = RECT{ dockIconCenter.x - 22, dockIconCenter.y - 22,
+                        dockIconCenter.x + 22, dockIconCenter.y + 22 };
+                    win.animTo = ClampToWorkspace(win.restoreRect, WorkspaceRect(mainWindow));
+                    ShowWindow(win.hwnd, SW_SHOW);
                     SetTimer(win.hwnd, kAnimTimerId, kAnimFrameMs, nullptr);
                     if (win.controller) win.controller->put_IsVisible(TRUE);
                     win.visible = true;
                     win.minimized = false;
-                }
-                else
-                {
-                    ShowWindow(win.hwnd, SW_RESTORE);
-                    SetWindowPos(win.hwnd, HWND_TOP, 0, 0, 0, 0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-                    SetForegroundWindow(win.hwnd);
                 }
                 return;
             }
@@ -993,48 +1153,54 @@ namespace kjmgzs
                 if (std::find(pending.begin(), pending.end(), index) == pending.end())
                 {
                     pending.push_back(index);
-                    CreateEnv();
                 }
+                CreateEnv();
                 return;
             }
 
             const RECT target = TargetRect(index);
-            HWND hwnd = CreateWindowExW(
-                WS_EX_APPWINDOW, kWindowClassName, config.items[index].title.c_str(),
-                WS_OVERLAPPED | WS_THICKFRAME | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
-                target.left, target.top, target.right - target.left, target.bottom - target.top,
-                nullptr, nullptr, instance, nullptr);
+            // 必须是 WS_CHILD 且父窗口带 WS_CLIPCHILDREN；Webview2 不支持分层/透明窗口。
+            HWND hwnd = CreateWindowExW(0, kWindowClassName,
+                config.items[index].title.c_str(),
+                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+                target.left, target.top, target.right - target.left,
+                target.bottom - target.top,
+                mainWindow, nullptr, instance, nullptr);
             if (hwnd == nullptr) return;
-
-            // Win11 原生圆角；Win10 下自动忽略。
-            const DWORD corner = 2; // DWMWCP_ROUND
-            DwmSetWindowAttribute(hwnd, 33, &corner, sizeof(corner));
 
             win.hwnd = hwnd;
             win.index = index;
             win.open = true;
             win.minimized = false;
-            win.active = true;
+            win.visible = true;
+            win.maximized = false;
+            win.loadError = false;
+            win.rect = target;
             win.restoreRect = target;
+            ++win.generation;
+            const UINT64 generation = win.generation;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&win));
+            UpdateChildRegion(win, target);
+            BringToFront(index);
 
-            // 从 Dock 图标位置缩放淡入打开。
             win.anim = WebWindow::AnimKind::Open;
             win.animStart = GetTickCount64();
-            win.animFrom = RECT{ dockIconCenter.x - 28, dockIconCenter.y - 28,
-                dockIconCenter.x + 28, dockIconCenter.y + 28 };
+            win.animFrom = RECT{ dockIconCenter.x - 24, dockIconCenter.y - 24,
+                dockIconCenter.x + 24, dockIconCenter.y + 24 };
             win.animTo = target;
             ShowWindow(hwnd, SW_SHOW);
-            SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             SetTimer(hwnd, kAnimTimerId, kAnimFrameMs, nullptr);
 
+            std::weak_ptr<Impl> weak = shared_from_this();
             auto* handler = new ControllerCreatedHandler(
-                [this, index](HRESULT hr, ICoreWebView2Controller* controller)
+                [weak, index, generation, hwnd](HRESULT hr, ICoreWebView2Controller* controller)
                 {
-                    if (FAILED(hr) || controller == nullptr ||
-                        index >= static_cast<int>(windows.size())) return;
-                    WebWindow& w = *windows[index];
-                    if (w.hwnd == nullptr) return;
+                    auto self = weak.lock();
+                    if (!self || self->shuttingDown ||
+                        FAILED(hr) || controller == nullptr ||
+                        index >= static_cast<int>(self->windows.size())) return;
+                    WebWindow& w = *self->windows[index];
+                    if (w.hwnd != hwnd || w.generation != generation) return;
                     w.controller = controller;
                     controller->get_CoreWebView2(&w.webview);
                     ComPtr<ICoreWebView2Controller3> controller3;
@@ -1045,10 +1211,17 @@ namespace kjmgzs
                     SetWebBounds(w);
                     if (w.webview)
                     {
-                        auto* newWin = new NewWindowHandler(w.webview.Get());
+                        // 关闭浏览器默认右键菜单与缩放浮层，统一使用程序自绘 UI。
+                        ComPtr<ICoreWebView2Settings> settings;
+                        if (SUCCEEDED(w.webview->get_Settings(&settings)) && settings)
+                        {
+                            settings->put_AreDefaultContextMenusEnabled(FALSE);
+                            settings->put_IsZoomControlEnabled(FALSE);
+                        }
+                        auto* newWin = new NewWindowHandler(w.webview);
                         w.webview->add_NewWindowRequested(newWin, &w.newWindowToken);
                         newWin->Release();
-                        const WebPageItem& item = config.items[index];
+                        const WebPageItem& item = self->config.items[index];
                         if (!item.url.empty())
                         {
                             w.webview->Navigate(item.url.c_str());
@@ -1062,14 +1235,61 @@ namespace kjmgzs
                     if (w.anim == WebWindow::AnimKind::None)
                     {
                         controller->put_IsVisible(TRUE);
-                        w.visible = true;
                     }
                 });
             const HRESULT hr = environment->CreateCoreWebView2Controller(hwnd, handler);
             handler->Release();
             if (FAILED(hr))
             {
-                DestroyWindow(hwnd);
+                win.loadError = true;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+        }
+
+        void ApplyRemoteConfig(const DesktopConfig& remote)
+        {
+            if (hasLocalConfig || remote.items.empty()) return;
+            // 销毁已打开的子窗口，防止旧窗口索引与新清单错位。
+            for (auto& win : windows)
+            {
+                if (win->hwnd != nullptr) DestroyWindow(win->hwnd);
+            }
+            windows.clear();
+            config = remote;
+            pending.clear();
+            windows.resize(config.items.size());
+            for (size_t i = 0; i < windows.size(); ++i)
+            {
+                windows[i].reset(new WebWindow());
+                windows[i]->index = static_cast<int>(i);
+            }
+        }
+
+        void ApplyConfig(const DesktopConfig& cfg)
+        {
+            config = cfg;
+            cascade = 0;
+            windows.resize(config.items.size());
+            for (size_t i = 0; i < windows.size(); ++i)
+            {
+                windows[i].reset(new WebWindow());
+                windows[i]->index = static_cast<int>(i);
+            }
+            if (g_hasPendingRemoteConfig && !hasLocalConfig)
+            {
+                ApplyRemoteConfig(g_pendingRemoteConfig);
+            }
+        }
+
+        void OnParentResized()
+        {
+            if (mainWindow == nullptr) return;
+            const RECT ws = WorkspaceRect(mainWindow);
+            for (auto& win : windows)
+            {
+                if (win->hwnd == nullptr || win->anim != WebWindow::AnimKind::None) continue;
+                const RECT target = win->maximized ? ws : ClampToWorkspace(win->rect, ws);
+                ApplyChildRect(*win, target);
             }
         }
     };
@@ -1083,14 +1303,14 @@ namespace kjmgzs
     bool DesktopHost::Initialize(HINSTANCE instance, HWND mainWindow)
     {
         if (impl_ != nullptr) return true;
-        impl_ = new Impl();
-        impl_->instance = instance;
-        impl_->mainWindow = mainWindow;
-        impl_->config = LoadConfig(impl_->hasLocalConfig);
+        auto impl = std::make_shared<Impl>();
+        impl->instance = instance;
+        impl->mainWindow = mainWindow;
+        impl->config = LoadConfig(impl->hasLocalConfig);
 
         WNDCLASSEXW wcex{};
         wcex.cbSize = sizeof(wcex);
-        wcex.style = CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW;
+        wcex.style = CS_DBLCLKS;
         wcex.lpfnWndProc = WebWindowProc;
         wcex.hInstance = instance;
         wcex.hIcon = LoadIcon(instance, MAKEINTRESOURCE(IDI_KJMGZS));
@@ -1099,13 +1319,13 @@ namespace kjmgzs
         wcex.lpszClassName = kWindowClassName;
         RegisterClassExW(&wcex);
 
-        impl_->windows.resize(impl_->config.items.size());
-        for (size_t i = 0; i < impl_->windows.size(); ++i)
-        {
-            impl_->windows[i].reset(new WebWindow());
-            impl_->windows[i]->index = static_cast<int>(i);
-        }
-        impl_->initialized = true;
+        // WebView2 环境与回调要求 UI 线程处于 STA COM 中。
+        const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        impl->comInitialized = SUCCEEDED(comHr) || comHr == RPC_E_CHANGED_MODE;
+
+        impl->ApplyConfig(impl->config);
+        impl->initialized = true;
+        impl_ = impl;
         impl_->CreateEnv();
         return true;
     }
@@ -1113,18 +1333,25 @@ namespace kjmgzs
     void DesktopHost::Shutdown()
     {
         if (impl_ == nullptr) return;
-        for (auto& win : impl_->windows)
+        std::shared_ptr<Impl> impl = impl_;
+        impl->shuttingDown = true;
+        for (auto& win : impl->windows)
         {
             if (win->hwnd != nullptr)
             {
                 DestroyWindow(win->hwnd);
             }
         }
-        impl_->windows.clear();
-        impl_->environment.Reset();
-        impl_->envRef.Reset();
-        delete impl_;
-        impl_ = nullptr;
+        impl->windows.clear();
+        impl->pending.clear();
+        impl->environment.Reset();
+        impl->envRef.Reset();
+        if (impl->comInitialized)
+        {
+            CoUninitialize();
+            impl->comInitialized = false;
+        }
+        impl_.reset();
     }
 
     bool ParseWindowsConfig(const std::string& json, DesktopConfig& config)
@@ -1139,13 +1366,11 @@ namespace kjmgzs
 
     void DesktopHost::SetRemoteConfig(const DesktopConfig& config)
     {
-        if (impl_ == nullptr || impl_->hasLocalConfig || config.items.empty()) return;
-        impl_->config = config;
-        impl_->windows.resize(config.items.size());
-        for (size_t i = 0; i < impl_->windows.size(); ++i)
+        g_pendingRemoteConfig = config;
+        g_hasPendingRemoteConfig = true;
+        if (impl_ != nullptr)
         {
-            impl_->windows[i].reset(new WebWindow());
-            impl_->windows[i]->index = static_cast<int>(i);
+            impl_->ApplyRemoteConfig(config);
         }
     }
 
@@ -1161,24 +1386,19 @@ namespace kjmgzs
             index < static_cast<int>(impl_->windows.size()) && impl_->windows[index]->open;
     }
 
-    bool DesktopHost::IsWindowMinimized(int index) const
-    {
-        return impl_ != nullptr && index >= 0 &&
-            index < static_cast<int>(impl_->windows.size()) && impl_->windows[index]->minimized;
-    }
-
-    bool DesktopHost::IsAnimating(int index) const
-    {
-        return impl_ != nullptr && index >= 0 &&
-            index < static_cast<int>(impl_->windows.size()) &&
-            impl_->windows[index]->anim != WebWindow::AnimKind::None;
-    }
-
     void DesktopHost::Activate(int index, POINT dockIconCenter)
     {
         if (impl_ != nullptr)
         {
             impl_->OpenWindow(index, dockIconCenter);
+        }
+    }
+
+    void DesktopHost::BringToFront(int index)
+    {
+        if (impl_ != nullptr)
+        {
+            impl_->BringToFront(index);
         }
     }
 
@@ -1194,25 +1414,11 @@ namespace kjmgzs
         }
     }
 
-    HWND DesktopHost::FirstWindow() const
+    void DesktopHost::OnParentResized()
     {
-        if (impl_ == nullptr) return nullptr;
-        for (auto& win : impl_->windows)
+        if (impl_ != nullptr)
         {
-            if (win->hwnd != nullptr) return win->hwnd;
-        }
-        return nullptr;
-    }
-
-    void DesktopHost::BringAllToFront()
-    {
-        if (impl_ == nullptr) return;
-        for (auto& win : impl_->windows)
-        {
-            if (win->hwnd != nullptr && !win->minimized && win->anim == WebWindow::AnimKind::None)
-            {
-                SetWindowPos(win->hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            }
+            impl_->OnParentResized();
         }
     }
 }

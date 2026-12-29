@@ -66,6 +66,8 @@ namespace
     ULONGLONG g_dockHoverStart = 0;
     double g_dockHoverProgress = 0.0;
     bool g_dockAnimating = false;
+    bool g_aboutVisible = false;
+    bool g_hoverAboutClose = false;
     // 碎片先停留 2 秒，再依次播放合成、图片缩小和标题显现。
     constexpr ULONGLONG kFragmentDisplayDelay = 2000;   //时间
     constexpr ULONGLONG kAssemblyDuration = 2200;
@@ -919,6 +921,93 @@ namespace
         return POINT{ (r.left + r.right) / 2, (r.top + r.bottom) / 2 };
     }
 
+    RECT GetAboutPanelRect(const RECT& clientRect)
+    {
+        const int width = (std::min)(520, (std::max)(280, static_cast<int>(clientRect.right) - 120));
+        const int height = (std::min)(300, (std::max)(200,
+            static_cast<int>(clientRect.bottom) - kCaptionHeight - 190));
+        const int left = (clientRect.right - width) / 2;
+        const int top = kCaptionHeight + (clientRect.bottom - kCaptionHeight - 108 - height) / 2;
+        return RECT{ left, top, left + width, top + height };
+    }
+
+    RECT GetAboutCloseRect(const RECT& clientRect)
+    {
+        const RECT panel = GetAboutPanelRect(clientRect);
+        return RECT{ panel.right - 44, panel.top + 14, panel.right - 14, panel.top + 44 };
+    }
+
+    void DrawAboutPanel(Gdiplus::Graphics& graphics, const RECT& clientRect)
+    {
+        const RECT panelRect = GetAboutPanelRect(clientRect);
+        const Gdiplus::RectF panel(static_cast<float>(panelRect.left),
+            static_cast<float>(panelRect.top),
+            static_cast<float>(panelRect.right - panelRect.left),
+            static_cast<float>(panelRect.bottom - panelRect.top));
+
+        Gdiplus::GraphicsPath shadowPath;
+        AddRoundedRectPath(shadowPath, Gdiplus::RectF(panel.X + 6.0f, panel.Y + 14.0f,
+            panel.Width, panel.Height), 18.0f);
+        Gdiplus::SolidBrush shadowFill(Gdiplus::Color(150, 0, 0, 0));
+        graphics.FillPath(&shadowFill, &shadowPath);
+
+        Gdiplus::GraphicsPath panelPath;
+        AddRoundedRectPath(panelPath, panel, 18.0f);
+        Gdiplus::SolidBrush panelFill(Gdiplus::Color(240, 12, 15, 21));
+        graphics.FillPath(&panelFill, &panelPath);
+        Gdiplus::Pen panelPen(Gdiplus::Color(62, 255, 255, 255), 1.0f);
+        graphics.DrawPath(&panelPen, &panelPath);
+
+        Gdiplus::Pen accentPen(Gdiplus::Color(255, 18, 232, 224), 1.5f);
+        graphics.DrawLine(&accentPen, panel.X + panel.Width * 0.24f, panel.Y + 0.75f,
+            panel.X + panel.Width * 0.76f, panel.Y + 0.75f);
+
+        const RECT closeRect = GetAboutCloseRect(clientRect);
+        const Gdiplus::RectF closeBox(static_cast<float>(closeRect.left),
+            static_cast<float>(closeRect.top),
+            static_cast<float>(closeRect.right - closeRect.left),
+            static_cast<float>(closeRect.bottom - closeRect.top));
+        Gdiplus::GraphicsPath closePath;
+        AddRoundedRectPath(closePath, closeBox, 8.0f);
+        Gdiplus::SolidBrush closeFill(g_hoverAboutClose
+            ? Gdiplus::Color(220, 232, 74, 70) : Gdiplus::Color(35, 255, 255, 255));
+        graphics.FillPath(&closeFill, &closePath);
+        Gdiplus::Pen closePen(Gdiplus::Color(210, 255, 255, 255), 1.5f);
+        const float cx = closeBox.X + closeBox.Width / 2.0f;
+        const float cy = closeBox.Y + closeBox.Height / 2.0f;
+        graphics.DrawLine(&closePen, cx - 5.0f, cy - 5.0f, cx + 5.0f, cy + 5.0f);
+        graphics.DrawLine(&closePen, cx + 5.0f, cy - 5.0f, cx - 5.0f, cy + 5.0f);
+
+        Gdiplus::StringFormat leftFormat;
+        leftFormat.SetAlignment(Gdiplus::StringAlignmentNear);
+        leftFormat.SetLineAlignment(Gdiplus::StringAlignmentNear);
+        Gdiplus::Font titleFont = MakeFont(24.0f, Gdiplus::FontStyleBold,
+            L"Microsoft YaHei UI", L"SimHei");
+        Gdiplus::SolidBrush titleBrush(Gdiplus::Color(255, 238, 240, 245));
+        graphics.DrawString(L"关于科技喵工作室", -1, &titleFont,
+            Gdiplus::RectF(panel.X + 28.0f, panel.Y + 24.0f, panel.Width - 100.0f, 42.0f),
+            &leftFormat, &titleBrush);
+
+        Gdiplus::Font bodyFont = MakeFont(13.5f, Gdiplus::FontStyleRegular,
+            L"Microsoft YaHei UI", L"Segoe UI");
+        Gdiplus::SolidBrush bodyBrush(Gdiplus::Color(220, 168, 178, 194));
+        const wchar_t* lines[] =
+        {
+            L"版本 1.1  ·  WebView2 内嵌工作台",
+            L"所有网页窗口均为当前主窗口的子窗口，拖拽与缩放不会越界。",
+            L"Dock 与关于面板全部自绘，不使用系统菜单栏。",
+            L"网页清单与内容由后端下发，可在 exe 同目录 windows.json 覆盖。"
+        };
+        float y = panel.Y + 86.0f;
+        for (const wchar_t* line : lines)
+        {
+            graphics.DrawString(line, -1, &bodyFont,
+                Gdiplus::RectF(panel.X + 28.0f, y, panel.Width - 56.0f, 30.0f),
+                &leftFormat, &bodyBrush);
+            y += 32.0f;
+        }
+    }
+
     void DrawGlowEllipse(Gdiplus::Graphics& graphics, float x, float y, float w, float h,
         BYTE centerAlpha, BYTE r, BYTE g, BYTE b)
     {
@@ -1034,9 +1123,14 @@ namespace
         Gdiplus::Font subFont = MakeFont(15.0f, Gdiplus::FontStyleRegular,
             L"Microsoft YaHei UI", L"Segoe UI");
         Gdiplus::SolidBrush subBrush(Gdiplus::Color(170, 149, 156, 171));
-        graphics.DrawString(L"点击下方图标打开内嵌网页窗口 · 自由拖拽、缩放、层叠", -1,
+        graphics.DrawString(L"点击下方图标打开内嵌网页窗口 · 窗口限定在主窗口内，可拖拽、缩放、层叠", -1,
             &subFont, Gdiplus::RectF(0.0f, centerY + 26.0f,
                 static_cast<Gdiplus::REAL>(width), 32.0f), &centerFormat, &subBrush);
+
+        if (g_aboutVisible)
+        {
+            DrawAboutPanel(graphics, clientRect);
+        }
 
         // 底部 Dock
         const DockGeometry dock = GetDockGeometry(clientRect);
@@ -1921,7 +2015,8 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow)
    hInst = hInstance; // 将实例句柄存储在全局变量中
 
    const DWORD mainWindowStyle = WS_OVERLAPPED | WS_THICKFRAME
-       | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+       | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
+       | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
    MONITORINFO monitorInfo{ sizeof(monitorInfo) };
    GetMonitorInfoW(MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY), &monitorInfo);
    const RECT& work = monitorInfo.rcWork;
@@ -2036,17 +2131,27 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                 g_dockAnimating = true;
                 SetTimer(hWnd, kDockTimerId, 16, nullptr);
             }
+            const RECT aboutClose = GetAboutCloseRect(clientRect);
+            const bool hoverAboutClose = g_aboutVisible &&
+                PtInRect(&aboutClose, point) != FALSE;
+            if (hoverAboutClose != g_hoverAboutClose)
+            {
+                g_hoverAboutClose = hoverAboutClose;
+                InvalidateRect(hWnd, nullptr, FALSE);
+            }
         }
         break;
     case WM_MOUSELEAVE:
         if (hWnd == g_mainWindow)
         {
-            if (g_hoverCaptionButton != -1 || g_hoverDock != -1)
+            if (g_hoverCaptionButton != -1 || g_hoverDock != -1 || g_hoverAboutClose)
             {
                 g_hoverCaptionButton = -1;
                 g_hoverDock = -1;
+                g_hoverAboutClose = false;
                 g_dockAnimating = true;
                 SetTimer(hWnd, kDockTimerId, 16, nullptr);
+                InvalidateRect(hWnd, nullptr, FALSE);
             }
         }
         break;
@@ -2056,6 +2161,22 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             POINT point = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
             RECT clientRect;
             GetClientRect(hWnd, &clientRect);
+            if (g_aboutVisible)
+            {
+                const RECT aboutClose = GetAboutCloseRect(clientRect);
+                const RECT aboutPanel = GetAboutPanelRect(clientRect);
+                if (PtInRect(&aboutClose, point))
+                {
+                    g_aboutVisible = false;
+                    g_hoverAboutClose = false;
+                    InvalidateRect(hWnd, nullptr, FALSE);
+                    return 0;
+                }
+                if (PtInRect(&aboutPanel, point))
+                {
+                    return 0;
+                }
+            }
             const int button = HitTestCaptionButton(point.x, point.y, clientRect.right);
             if (button >= 0)
             {
@@ -2112,13 +2233,13 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                 if (pressed < pageCount)
                 {
                     const POINT center = GetDockIconCenter(pressed, clientRect);
-                    POINT screenCenter = center;
-                    ClientToScreen(hWnd, &screenCenter);
-                    kjmgzs::DesktopHost::Instance().Activate(pressed, screenCenter);
+                    kjmgzs::DesktopHost::Instance().Activate(pressed, center);
                 }
                 else
                 {
-                    DialogBox(hInst, MAKEINTRESOURCE(IDD_ABOUTBOX), hWnd, About);
+                    g_aboutVisible = !g_aboutVisible;
+                    g_hoverAboutClose = false;
+                    InvalidateRect(hWnd, nullptr, FALSE);
                 }
             }
             return 0;
@@ -2149,7 +2270,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                 }
                 else
                 {
-                    DialogBox(hInst, MAKEINTRESOURCE(IDD_ABOUTBOX), hWnd, About);
+                    g_aboutVisible = !g_aboutVisible;
+                    g_hoverAboutClose = false;
+                    InvalidateRect(hWnd, nullptr, FALSE);
                 }
             }
             return 0;
@@ -2158,7 +2281,23 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
     case WM_SIZE:
         if (hWnd == g_mainWindow)
         {
+            kjmgzs::DesktopHost::Instance().OnParentResized();
+            g_aboutVisible = false;
+            g_hoverAboutClose = false;
             InvalidateRect(hWnd, nullptr, FALSE);
+        }
+        break;
+    case WM_SYSCOMMAND:
+        // 屏蔽系统菜单，全部改用自绘标题栏与 Dock。
+        if ((wParam & 0xFFF0) == SC_KEYMENU || (wParam & 0xFFF0) == SC_MOUSEMENU)
+        {
+            return 0;
+        }
+        break;
+    case WM_CONTEXTMENU:
+        if (hWnd == g_mainWindow)
+        {
+            return 0;
         }
         break;
     case WM_CLOSE:
@@ -2311,7 +2450,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             switch (wmId)
             {
             case IDM_ABOUT:
-                DialogBox(hInst, MAKEINTRESOURCE(IDD_ABOUTBOX), hWnd, About);
+                g_aboutVisible = !g_aboutVisible;
+                g_hoverAboutClose = false;
+                InvalidateRect(hWnd, nullptr, FALSE);
                 break;
             case IDM_EXIT:
                 SendMessageW(hWnd, WM_CLOSE, 0, 0);

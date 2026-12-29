@@ -1,6 +1,7 @@
 ﻿#pragma once
 
 #include <windows.h>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -26,29 +27,28 @@ namespace kjmgzs
     // 解析 windows.json（UTF-8），成功且条目非空时返回 true。
     bool ParseWindowsConfig(const std::string& json, DesktopConfig& config);
 
+    // 网页窗口全部是主窗口的子窗口，绝不跑出主窗口客户区。
     class DesktopHost
     {
     public:
         static DesktopHost& Instance();
 
-        // 初始化 WebView2 环境与窗口清单；mainWindow 用于关闭时的联动。
+        // 初始化 WebView2 环境与窗口清单；mainWindow 是网页窗口的唯一父窗口。
         bool Initialize(HINSTANCE instance, HWND mainWindow);
         void Shutdown();
 
         const DesktopConfig& Config() const;
-        // 远程清单仅在本地 windows.json 缺失时生效。
+        // 远程清单仅在本地 windows.json 缺失时生效；允许在 Initialize 之前调用。
         void SetRemoteConfig(const DesktopConfig& config);
         bool IsOpen(int index) const;
-        bool IsWindowMinimized(int index) const;
-        bool IsAnimating(int index) const;
 
-        // 从 Dock 图标处弹出窗口；若已打开则激活，若最小化则还原。
+        // dockIconCenter 使用主窗口客户区坐标；若已打开则置顶激活，若最小化则还原。
         void Activate(int index, POINT dockIconCenter);
+        void BringToFront(int index);
         void CloseAll();
 
-        // 由主窗口转发崩溃/关闭流程。
-        HWND FirstWindow() const;
-        void BringAllToFront();
+        // 主窗口尺寸变化时把所有子窗口约束回主窗口内部。
+        void OnParentResized();
 
     private:
         DesktopHost() = default;
@@ -57,6 +57,6 @@ namespace kjmgzs
         DesktopHost& operator=(const DesktopHost&) = delete;
 
         struct Impl;
-        Impl* impl_ = nullptr;
+        std::shared_ptr<Impl> impl_;
     };
 }
