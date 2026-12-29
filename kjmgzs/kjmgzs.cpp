@@ -2343,16 +2343,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                 && previousBitmap != nullptr && previousBitmap != HGDI_ERROR;
             HDC paintDc = useBuffer ? bufferDc : ps.hdc;
 
-            HBRUSH backgroundBrush = CreateSolidBrush(RGB(245, 248, 255));
-            FillRect(paintDc, &clientRect, backgroundBrush);
-            DeleteObject(backgroundBrush);
             Gdiplus::Graphics graphics(paintDc);
-            if (g_background != nullptr && g_background->GetLastStatus() == Gdiplus::Ok)
-            {
-                Gdiplus::Rect backgroundRect(0, 0, clientRect.right, clientRect.bottom);
-                graphics.DrawImage(g_background, backgroundRect);
-            }
-
             DrawStudioContent(graphics, clientRect);
             DrawCaptionButtons(graphics, hWnd, clientRect.right);
             if (useBuffer)
