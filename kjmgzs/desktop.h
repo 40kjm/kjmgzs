@@ -51,6 +51,8 @@ namespace kjmgzs
         void Activate(int index, POINT dockIconCenter);
         void BringToFront(int index);
         void CloseAll();
+        // 清除 WebView2 内所有站点的登录态（Cookie、本地存储、IndexedDB 等）。
+        bool ClearSessionData();
 
         // 主窗口尺寸变化时把所有子窗口约束回主窗口内部。
         void OnParentResized();

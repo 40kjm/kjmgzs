@@ -121,6 +121,20 @@ namespace kjmgzs
             std::function<void(HRESULT, ICoreWebView2Controller*)> cb_;
         };
 
+        class ClearBrowsingDataHandler : public ComHandler<ICoreWebView2ClearBrowsingDataCompletedHandler>
+        {
+        public:
+            explicit ClearBrowsingDataHandler(std::function<void(HRESULT)> cb)
+                : cb_(std::move(cb)) {}
+            HRESULT STDMETHODCALLTYPE Invoke(HRESULT errorCode) override
+            {
+                cb_(errorCode);
+                return S_OK;
+            }
+        private:
+            std::function<void(HRESULT)> cb_;
+        };
+
         class NewWindowHandler : public ComHandler<ICoreWebView2NewWindowRequestedEventHandler>
         {
         public:
@@ -1136,6 +1150,7 @@ namespace kjmgzs
         std::vector<std::unique_ptr<WebWindow>> windows;
         ComPtr<ICoreWebView2Environment> environment;
         ComPtr<ICoreWebView2Environment> envRef;
+        ComPtr<ICoreWebView2Profile2> profile2;
         std::vector<Gdiplus::Image*> iconCache;
         std::vector<int> pending;
         bool initialized = false;
@@ -1321,6 +1336,18 @@ namespace kjmgzs
                     if (w.hwnd != hwnd || w.generation != generation) return;
                     w.controller = controller;
                     controller->get_CoreWebView2(&w.webview);
+                    if (!self->profile2 && w.webview)
+                    {
+                        ComPtr<ICoreWebView2_13> webview13;
+                        if (SUCCEEDED(w.webview.As(&webview13)) && webview13)
+                        {
+                            ComPtr<ICoreWebView2Profile> profile;
+                            if (SUCCEEDED(webview13->get_Profile(&profile)) && profile)
+                            {
+                                profile.As(&self->profile2);
+                            }
+                        }
+                    }
                     ComPtr<ICoreWebView2Controller3> controller3;
                     if (SUCCEEDED(controller->QueryInterface(IID_PPV_ARGS(&controller3))))
                     {
@@ -1368,6 +1395,21 @@ namespace kjmgzs
         {
             for (Gdiplus::Image* image : iconCache) delete image;
             iconCache.clear();
+        }
+
+        bool ClearSessionData()
+        {
+            if (shuttingDown) return false;
+            // 关闭所有网页窗口，避免清理时页面仍持有会话
+            for (auto& win : windows)
+            {
+                if (win->hwnd != nullptr) DestroyWindow(win->hwnd);
+            }
+            if (!profile2) return true;   // 从未打开过网页，本来就没有登录态
+            auto* handler = new ClearBrowsingDataHandler([](HRESULT) {});
+            const HRESULT hr = profile2->ClearBrowsingDataAll(handler);
+            handler->Release();
+            return SUCCEEDED(hr);
         }
 
         void ApplyRemoteConfig(const DesktopConfig& remote)
@@ -1558,6 +1600,11 @@ namespace kjmgzs
                 DestroyWindow(win->hwnd);
             }
         }
+    }
+
+    bool DesktopHost::ClearSessionData()
+    {
+        return impl_ != nullptr && impl_->ClearSessionData();
     }
 
     void DesktopHost::OnParentResized()

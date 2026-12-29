@@ -1,7 +1,7 @@
 {
   "appName": "科技喵工作室",
-  "version": "1.2.0",
-  "releaseNotes": "新增静默自动更新；内嵌网页工作台与图标优化",
+  "version": "1.3.0",
+  "releaseNotes": "新增登录态管理面板：一键打开站点登录、清除 WebView2 登录态",
   "updateAsset": "科技喵工作室-便携版-x64.zip",
   "password": "CHANGE_ME",
   "maxVerifyAttemptsPerMinute": 12,

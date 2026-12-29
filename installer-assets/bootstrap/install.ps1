@@ -66,7 +66,7 @@ $desktopShortcut.Save()
 
 New-Item -Path $uninstallKeyPath -Force | Out-Null
 Set-ItemProperty -Path $uninstallKeyPath -Name 'DisplayName' -Value $appName
-Set-ItemProperty -Path $uninstallKeyPath -Name 'DisplayVersion' -Value '1.2.0'
+Set-ItemProperty -Path $uninstallKeyPath -Name 'DisplayVersion' -Value '1.3.0'
 Set-ItemProperty -Path $uninstallKeyPath -Name 'Publisher' -Value $appName
 Set-ItemProperty -Path $uninstallKeyPath -Name 'InstallLocation' -Value $installDir
 Set-ItemProperty -Path $uninstallKeyPath -Name 'DisplayIcon' -Value (Join-Path $installDir 'kjmgzs.exe')

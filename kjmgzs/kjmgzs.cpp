@@ -52,7 +52,7 @@ namespace
     // 默认不内置线上部署地址或分享码；通过 --server= / KJMGZS_SERVER / exe 同目录 server.txt 配置。
     constexpr wchar_t kDefaultServerUrl[] = L"";
     constexpr wchar_t kDefaultShareCode[] = L"";
-    constexpr wchar_t kAppVersion[] = L"1.2.0";
+    constexpr wchar_t kAppVersion[] = L"1.3.0";
     constexpr DWORD kHttpTimeoutMs = 12000;
     constexpr DWORD kUpdateHttpTimeoutMs = 60000;
     constexpr DWORD kUpdateStartDelayMs = 5000;
@@ -73,7 +73,6 @@ namespace
     int g_pressedCaptionButton = -1;
     int g_hoverDock = -1;
     int g_pressedDock = -1;
-    bool g_hoverAboutUpdate = false;
     ULONGLONG g_updateLastCheck = 0;
     std::atomic<int> g_updateState{ 0 };
     std::atomic<bool> g_updateBusy{ false };
@@ -86,6 +85,14 @@ namespace
     bool g_dockAnimating = false;
     bool g_aboutVisible = false;
     bool g_hoverAboutClose = false;
+    bool g_hoverAboutUpdate = false;
+    bool g_sessionVisible = false;
+    bool g_hoverAboutSession = false;
+    bool g_hoverSessionClose = false;
+    int g_hoverSessionSite = -1;
+    bool g_hoverSessionClear = false;
+    bool g_hoverSessionDone = false;
+    std::wstring g_sessionStatus = L"清除后需重新登录";
     // 碎片先停留 2 秒，再依次播放合成、图片缩小和标题显现。
     constexpr ULONGLONG kFragmentDisplayDelay = 2000;   //时间
     constexpr ULONGLONG kAssemblyDuration = 2200;
@@ -1221,8 +1228,18 @@ namespace
     RECT GetAboutPanelRect(const RECT& clientRect)
     {
         const int width = (std::min)(520, (std::max)(280, static_cast<int>(clientRect.right) - 120));
-        const int height = (std::min)(300, (std::max)(200,
-            static_cast<int>(clientRect.bottom) - kCaptionHeight - 190));
+        const int height = (std::min)(340, (std::max)(240,
+            static_cast<int>(clientRect.bottom) - kCaptionHeight - 170));
+        const int left = (clientRect.right - width) / 2;
+        const int top = kCaptionHeight + (clientRect.bottom - kCaptionHeight - 108 - height) / 2;
+        return RECT{ left, top, left + width, top + height };
+    }
+
+    RECT GetSessionPanelRect(const RECT& clientRect)
+    {
+        const int width = (std::min)(560, (std::max)(300, static_cast<int>(clientRect.right) - 100));
+        const int height = (std::min)(360, (std::max)(260,
+            static_cast<int>(clientRect.bottom) - kCaptionHeight - 150));
         const int left = (clientRect.right - width) / 2;
         const int top = kCaptionHeight + (clientRect.bottom - kCaptionHeight - 108 - height) / 2;
         return RECT{ left, top, left + width, top + height };
@@ -1240,14 +1257,69 @@ namespace
         return RECT{ panel.left + 28, panel.bottom - 60, panel.left + 148, panel.bottom - 26 };
     }
 
-    void DrawAboutPanel(Gdiplus::Graphics& graphics, const RECT& clientRect)
+    RECT GetAboutSessionRect(const RECT& clientRect)
     {
-        const RECT panelRect = GetAboutPanelRect(clientRect);
-        const Gdiplus::RectF panel(static_cast<float>(panelRect.left),
-            static_cast<float>(panelRect.top),
-            static_cast<float>(panelRect.right - panelRect.left),
-            static_cast<float>(panelRect.bottom - panelRect.top));
+        const RECT panel = GetAboutPanelRect(clientRect);
+        return RECT{ panel.left + 160, panel.bottom - 60, panel.left + 280, panel.bottom - 26 };
+    }
 
+    RECT GetSessionCloseRect(const RECT& clientRect)
+    {
+        const RECT panel = GetSessionPanelRect(clientRect);
+        return RECT{ panel.right - 44, panel.top + 14, panel.right - 14, panel.top + 44 };
+    }
+
+    RECT GetSessionSiteRect(const RECT& clientRect, int index)
+    {
+        const RECT panel = GetSessionPanelRect(clientRect);
+        const int column = index % 3;
+        const int row = index / 3;
+        const int cellW = (panel.right - panel.left - 56 - 24) / 3;
+        const int left = panel.left + 28 + column * (cellW + 12);
+        const int top = panel.top + 140 + row * 50;
+        return RECT{ left, top, left + cellW, top + 42 };
+    }
+
+    RECT GetSessionClearRect(const RECT& clientRect)
+    {
+        const RECT panel = GetSessionPanelRect(clientRect);
+        return RECT{ panel.left + 28, panel.bottom - 58, panel.left + 158, panel.bottom - 24 };
+    }
+
+    RECT GetSessionDoneRect(const RECT& clientRect)
+    {
+        const RECT panel = GetSessionPanelRect(clientRect);
+        return RECT{ panel.right - 128, panel.bottom - 58, panel.right - 28, panel.bottom - 24 };
+    }
+
+    void DrawPanelButton(Gdiplus::Graphics& graphics, const RECT& rect,
+        const wchar_t* label, bool hovered, bool danger = false)
+    {
+        const Gdiplus::RectF box(static_cast<float>(rect.left), static_cast<float>(rect.top),
+            static_cast<float>(rect.right - rect.left),
+            static_cast<float>(rect.bottom - rect.top));
+        Gdiplus::GraphicsPath path;
+        AddRoundedRectPath(path, box, 8.0f);
+        const Gdiplus::Color fillColor = hovered
+            ? (danger ? Gdiplus::Color(230, 210, 68, 62) : Gdiplus::Color(220, 26, 160, 190))
+            : (danger ? Gdiplus::Color(105, 175, 52, 48) : Gdiplus::Color(90, 22, 120, 148));
+        Gdiplus::SolidBrush fill(fillColor);
+        graphics.FillPath(&fill, &path);
+        Gdiplus::Pen pen(danger
+            ? Gdiplus::Color(150, 240, 130, 120) : Gdiplus::Color(130, 130, 220, 240), 1.0f);
+        graphics.DrawPath(&pen, &path);
+        Gdiplus::Font font = MakeFont(12.5f, Gdiplus::FontStyleRegular,
+            L"Microsoft YaHei UI", L"Segoe UI");
+        Gdiplus::SolidBrush brush(Gdiplus::Color(255, 235, 244, 250));
+        Gdiplus::StringFormat format;
+        format.SetAlignment(Gdiplus::StringAlignmentCenter);
+        format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        graphics.DrawString(label, -1, &font, box, &format, &brush);
+    }
+
+    void DrawPanelShell(Gdiplus::Graphics& graphics, const Gdiplus::RectF& panel,
+        BYTE accentR, BYTE accentG, BYTE accentB, const RECT& closeRect, bool hoverClose)
+    {
         Gdiplus::GraphicsPath shadowPath;
         AddRoundedRectPath(shadowPath, Gdiplus::RectF(panel.X + 6.0f, panel.Y + 14.0f,
             panel.Width, panel.Height), 18.0f);
@@ -1261,18 +1333,17 @@ namespace
         Gdiplus::Pen panelPen(Gdiplus::Color(62, 255, 255, 255), 1.0f);
         graphics.DrawPath(&panelPen, &panelPath);
 
-        Gdiplus::Pen accentPen(Gdiplus::Color(255, 18, 232, 224), 1.5f);
+        Gdiplus::Pen accentPen(Gdiplus::Color(255, accentR, accentG, accentB), 1.5f);
         graphics.DrawLine(&accentPen, panel.X + panel.Width * 0.24f, panel.Y + 0.75f,
             panel.X + panel.Width * 0.76f, panel.Y + 0.75f);
 
-        const RECT closeRect = GetAboutCloseRect(clientRect);
         const Gdiplus::RectF closeBox(static_cast<float>(closeRect.left),
             static_cast<float>(closeRect.top),
             static_cast<float>(closeRect.right - closeRect.left),
             static_cast<float>(closeRect.bottom - closeRect.top));
         Gdiplus::GraphicsPath closePath;
         AddRoundedRectPath(closePath, closeBox, 8.0f);
-        Gdiplus::SolidBrush closeFill(g_hoverAboutClose
+        Gdiplus::SolidBrush closeFill(hoverClose
             ? Gdiplus::Color(220, 232, 74, 70) : Gdiplus::Color(35, 255, 255, 255));
         graphics.FillPath(&closeFill, &closePath);
         Gdiplus::Pen closePen(Gdiplus::Color(210, 255, 255, 255), 1.5f);
@@ -1280,6 +1351,17 @@ namespace
         const float cy = closeBox.Y + closeBox.Height / 2.0f;
         graphics.DrawLine(&closePen, cx - 5.0f, cy - 5.0f, cx + 5.0f, cy + 5.0f);
         graphics.DrawLine(&closePen, cx + 5.0f, cy - 5.0f, cx - 5.0f, cy + 5.0f);
+    }
+
+    void DrawAboutPanel(Gdiplus::Graphics& graphics, const RECT& clientRect)
+    {
+        const RECT panelRect = GetAboutPanelRect(clientRect);
+        const Gdiplus::RectF panel(static_cast<float>(panelRect.left),
+            static_cast<float>(panelRect.top),
+            static_cast<float>(panelRect.right - panelRect.left),
+            static_cast<float>(panelRect.bottom - panelRect.top));
+        DrawPanelShell(graphics, panel, 18, 232, 224,
+            GetAboutCloseRect(clientRect), g_hoverAboutClose);
 
         Gdiplus::StringFormat leftFormat;
         leftFormat.SetAlignment(Gdiplus::StringAlignmentNear);
@@ -1296,7 +1378,7 @@ namespace
         Gdiplus::SolidBrush bodyBrush(Gdiplus::Color(220, 168, 178, 194));
         const wchar_t* lines[] =
         {
-            L"版本 1.2.0  ·  WebView2 内嵌工作台",
+            L"版本 1.3.0  ·  WebView2 内嵌工作台",
             L"所有网页窗口均为当前主窗口的子窗口，拖拽与缩放不会越界。",
             L"Dock 与关于面板全部自绘，不使用系统菜单栏。",
             L"网页清单与内容由后端下发，可在 exe 同目录 windows.json 覆盖。"
@@ -1310,29 +1392,10 @@ namespace
             y += 32.0f;
         }
 
-        const RECT updateRect = GetAboutUpdateRect(clientRect);
-        const Gdiplus::RectF updateBox(static_cast<float>(updateRect.left),
-            static_cast<float>(updateRect.top),
-            static_cast<float>(updateRect.right - updateRect.left),
-            static_cast<float>(updateRect.bottom - updateRect.top));
-        Gdiplus::GraphicsPath updatePath;
-        AddRoundedRectPath(updatePath, updateBox, 8.0f);
-        const bool busy = g_updateBusy.load();
-        Gdiplus::SolidBrush updateFill(g_hoverAboutUpdate
-            ? Gdiplus::Color(225, 26, 160, 190)
-            : Gdiplus::Color(90, 22, 120, 148));
-        graphics.FillPath(&updateFill, &updatePath);
-        Gdiplus::Pen updatePen(Gdiplus::Color(140, 130, 220, 240), 1.0f);
-        graphics.DrawPath(&updatePen, &updatePath);
-
-        Gdiplus::Font buttonFont = MakeFont(12.5f, Gdiplus::FontStyleRegular,
-            L"Microsoft YaHei UI", L"Segoe UI");
-        Gdiplus::SolidBrush buttonBrush(Gdiplus::Color(255, 235, 244, 250));
-        Gdiplus::StringFormat centerFormat;
-        centerFormat.SetAlignment(Gdiplus::StringAlignmentCenter);
-        centerFormat.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        graphics.DrawString(busy ? L"检查中..." : L"检查更新", -1, &buttonFont,
-            updateBox, &centerFormat, &buttonBrush);
+        DrawPanelButton(graphics, GetAboutUpdateRect(clientRect),
+            g_updateBusy.load() ? L"检查中..." : L"检查更新", g_hoverAboutUpdate);
+        DrawPanelButton(graphics, GetAboutSessionRect(clientRect),
+            L"登录态管理", g_hoverAboutSession);
 
         const std::wstring statusText = GetUpdateStatusText();
         Gdiplus::Font statusFont = MakeFont(12.0f, Gdiplus::FontStyleRegular,
@@ -1340,8 +1403,59 @@ namespace
         Gdiplus::SolidBrush statusBrush(g_updateDotVisible
             ? Gdiplus::Color(235, 90, 232, 224) : Gdiplus::Color(200, 168, 178, 194));
         graphics.DrawString(statusText.c_str(), -1, &statusFont,
-            Gdiplus::RectF(updateBox.X + updateBox.Width + 14.0f, updateBox.Y,
-                panel.Width - (updateBox.Width + 70.0f), updateBox.Height),
+            Gdiplus::RectF(panel.X + 294.0f, panel.Y + panel.Height - 60.0f,
+                panel.Width - 322.0f, 34.0f),
+            &leftFormat, &statusBrush);
+    }
+
+    void DrawSessionPanel(Gdiplus::Graphics& graphics, const RECT& clientRect)
+    {
+        const RECT panelRect = GetSessionPanelRect(clientRect);
+        const Gdiplus::RectF panel(static_cast<float>(panelRect.left),
+            static_cast<float>(panelRect.top),
+            static_cast<float>(panelRect.right - panelRect.left),
+            static_cast<float>(panelRect.bottom - panelRect.top));
+        DrawPanelShell(graphics, panel, 20, 190, 235,
+            GetSessionCloseRect(clientRect), g_hoverSessionClose);
+
+        Gdiplus::StringFormat leftFormat;
+        leftFormat.SetAlignment(Gdiplus::StringAlignmentNear);
+        leftFormat.SetLineAlignment(Gdiplus::StringAlignmentNear);
+        Gdiplus::Font titleFont = MakeFont(24.0f, Gdiplus::FontStyleBold,
+            L"Microsoft YaHei UI", L"SimHei");
+        Gdiplus::SolidBrush titleBrush(Gdiplus::Color(255, 238, 240, 245));
+        graphics.DrawString(L"登录态管理", -1, &titleFont,
+            Gdiplus::RectF(panel.X + 28.0f, panel.Y + 24.0f, panel.Width - 100.0f, 42.0f),
+            &leftFormat, &titleBrush);
+
+        Gdiplus::Font bodyFont = MakeFont(13.0f, Gdiplus::FontStyleRegular,
+            L"Microsoft YaHei UI", L"Segoe UI");
+        Gdiplus::SolidBrush bodyBrush(Gdiplus::Color(215, 168, 178, 194));
+        graphics.DrawString(L"登录态保存在本机 WebView2 配置中，不上传后端。", -1, &bodyFont,
+            Gdiplus::RectF(panel.X + 28.0f, panel.Y + 78.0f, panel.Width - 56.0f, 26.0f),
+            &leftFormat, &bodyBrush);
+        graphics.DrawString(L"点击下方站点打开内嵌窗口，登录或扫码一次即可长期保持。", -1, &bodyFont,
+            Gdiplus::RectF(panel.X + 28.0f, panel.Y + 104.0f, panel.Width - 56.0f, 26.0f),
+            &leftFormat, &bodyBrush);
+
+        const kjmgzs::DesktopConfig& config = kjmgzs::DesktopHost::Instance().Config();
+        for (int index = 0; index < static_cast<int>(config.items.size()) && index < 6; ++index)
+        {
+            DrawPanelButton(graphics, GetSessionSiteRect(clientRect, index),
+                config.items[index].title.c_str(), g_hoverSessionSite == index);
+        }
+
+        DrawPanelButton(graphics, GetSessionClearRect(clientRect),
+            L"清除登录态", g_hoverSessionClear, true);
+        DrawPanelButton(graphics, GetSessionDoneRect(clientRect),
+            L"关闭", g_hoverSessionDone);
+
+        Gdiplus::Font statusFont = MakeFont(12.0f, Gdiplus::FontStyleRegular,
+            L"Microsoft YaHei UI", L"Segoe UI");
+        Gdiplus::SolidBrush statusBrush(Gdiplus::Color(200, 168, 178, 194));
+        graphics.DrawString(g_sessionStatus.c_str(), -1, &statusFont,
+            Gdiplus::RectF(panel.X + 170.0f, panel.Y + panel.Height - 58.0f,
+                panel.Width - 310.0f, 34.0f),
             &leftFormat, &statusBrush);
     }
 
@@ -1467,6 +1581,10 @@ namespace
         if (g_aboutVisible)
         {
             DrawAboutPanel(graphics, clientRect);
+        }
+        if (g_sessionVisible)
+        {
+            DrawSessionPanel(graphics, clientRect);
         }
 
         // 底部 Dock
@@ -2489,18 +2607,67 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                 g_hoverAboutUpdate = hoverAboutUpdate;
                 InvalidateRect(hWnd, nullptr, FALSE);
             }
+            const RECT aboutSession = GetAboutSessionRect(clientRect);
+            const bool hoverAboutSession = g_aboutVisible &&
+                PtInRect(&aboutSession, point) != FALSE;
+            if (hoverAboutSession != g_hoverAboutSession)
+            {
+                g_hoverAboutSession = hoverAboutSession;
+                InvalidateRect(hWnd, nullptr, FALSE);
+            }
+            int hoverSessionSite = -1;
+            bool hoverSessionClose = false;
+            bool hoverSessionClear = false;
+            bool hoverSessionDone = false;
+            if (g_sessionVisible)
+            {
+                const RECT sessionClose = GetSessionCloseRect(clientRect);
+                const RECT sessionClear = GetSessionClearRect(clientRect);
+                const RECT sessionDone = GetSessionDoneRect(clientRect);
+                hoverSessionClose = PtInRect(&sessionClose, point) != FALSE;
+                hoverSessionClear = PtInRect(&sessionClear, point) != FALSE;
+                hoverSessionDone = PtInRect(&sessionDone, point) != FALSE;
+                const int count = (std::min)(6, static_cast<int>(
+                    kjmgzs::DesktopHost::Instance().Config().items.size()));
+                for (int index = 0; index < count; ++index)
+                {
+                    const RECT siteRect = GetSessionSiteRect(clientRect, index);
+                    if (PtInRect(&siteRect, point))
+                    {
+                        hoverSessionSite = index;
+                        break;
+                    }
+                }
+            }
+            if (hoverSessionSite != g_hoverSessionSite
+                || hoverSessionClose != g_hoverSessionClose
+                || hoverSessionClear != g_hoverSessionClear
+                || hoverSessionDone != g_hoverSessionDone)
+            {
+                g_hoverSessionSite = hoverSessionSite;
+                g_hoverSessionClose = hoverSessionClose;
+                g_hoverSessionClear = hoverSessionClear;
+                g_hoverSessionDone = hoverSessionDone;
+                InvalidateRect(hWnd, nullptr, FALSE);
+            }
         }
         break;
     case WM_MOUSELEAVE:
         if (hWnd == g_mainWindow)
         {
             if (g_hoverCaptionButton != -1 || g_hoverDock != -1 || g_hoverAboutClose
-                || g_hoverAboutUpdate)
+                || g_hoverAboutUpdate || g_hoverAboutSession || g_hoverSessionSite >= 0
+                || g_hoverSessionClose || g_hoverSessionClear || g_hoverSessionDone)
             {
                 g_hoverCaptionButton = -1;
                 g_hoverDock = -1;
                 g_hoverAboutClose = false;
                 g_hoverAboutUpdate = false;
+                g_hoverAboutSession = false;
+                g_hoverSessionSite = -1;
+                g_hoverSessionClose = false;
+                g_hoverSessionClear = false;
+                g_hoverSessionDone = false;
                 g_dockAnimating = true;
                 SetTimer(hWnd, kDockTimerId, 16, nullptr);
                 InvalidateRect(hWnd, nullptr, FALSE);
@@ -2513,6 +2680,47 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             POINT point = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
             RECT clientRect;
             GetClientRect(hWnd, &clientRect);
+            if (g_sessionVisible)
+            {
+                const RECT sessionPanel = GetSessionPanelRect(clientRect);
+                const RECT sessionClose = GetSessionCloseRect(clientRect);
+                const RECT sessionClear = GetSessionClearRect(clientRect);
+                const RECT sessionDone = GetSessionDoneRect(clientRect);
+                if (PtInRect(&sessionClose, point) || PtInRect(&sessionDone, point))
+                {
+                    g_sessionVisible = false;
+                    g_hoverSessionSite = -1;
+                    g_hoverSessionClose = false;
+                    g_hoverSessionClear = false;
+                    g_hoverSessionDone = false;
+                    InvalidateRect(hWnd, nullptr, FALSE);
+                    return 0;
+                }
+                if (PtInRect(&sessionClear, point))
+                {
+                    g_sessionStatus = kjmgzs::DesktopHost::Instance().ClearSessionData()
+                        ? L"已清除登录态，请重新打开站点登录" : L"清除失败，请稍后重试";
+                    InvalidateRect(hWnd, nullptr, FALSE);
+                    return 0;
+                }
+                const int count = (std::min)(6, static_cast<int>(
+                    kjmgzs::DesktopHost::Instance().Config().items.size()));
+                for (int index = 0; index < count; ++index)
+                {
+                    const RECT siteRect = GetSessionSiteRect(clientRect, index);
+                    if (PtInRect(&siteRect, point))
+                    {
+                        const POINT center{ (siteRect.left + siteRect.right) / 2,
+                            (siteRect.top + siteRect.bottom) / 2 };
+                        g_sessionVisible = false;
+                        g_hoverSessionSite = -1;
+                        kjmgzs::DesktopHost::Instance().Activate(index, center);
+                        InvalidateRect(hWnd, nullptr, FALSE);
+                        return 0;
+                    }
+                }
+                if (PtInRect(&sessionPanel, point)) return 0;
+            }
             if (g_aboutVisible)
             {
                 const RECT aboutClose = GetAboutCloseRect(clientRect);
@@ -2527,9 +2735,20 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                 if (PtInRect(&aboutPanel, point))
                 {
                     const RECT aboutUpdate = GetAboutUpdateRect(clientRect);
+                    const RECT aboutSession = GetAboutSessionRect(clientRect);
                     if (PtInRect(&aboutUpdate, point))
                     {
                         StartAutoUpdateCheck(true);
+                        InvalidateRect(hWnd, nullptr, FALSE);
+                    }
+                    else if (PtInRect(&aboutSession, point))
+                    {
+                        g_aboutVisible = false;
+                        g_sessionVisible = true;
+                        g_hoverAboutClose = false;
+                        g_hoverAboutUpdate = false;
+                        g_hoverAboutSession = false;
+                        g_sessionStatus = L"清除后需重新登录";
                         InvalidateRect(hWnd, nullptr, FALSE);
                     }
                     return 0;
@@ -2596,7 +2815,10 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                 else
                 {
                     g_aboutVisible = !g_aboutVisible;
+                    g_sessionVisible = false;
                     g_hoverAboutClose = false;
+                    g_hoverAboutUpdate = false;
+                    g_hoverAboutSession = false;
                     InvalidateRect(hWnd, nullptr, FALSE);
                 }
             }
@@ -2629,7 +2851,10 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                 else
                 {
                     g_aboutVisible = !g_aboutVisible;
+                    g_sessionVisible = false;
                     g_hoverAboutClose = false;
+                    g_hoverAboutUpdate = false;
+                    g_hoverAboutSession = false;
                     InvalidateRect(hWnd, nullptr, FALSE);
                 }
             }
@@ -2641,8 +2866,14 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         {
             kjmgzs::DesktopHost::Instance().OnParentResized();
             g_aboutVisible = false;
+            g_sessionVisible = false;
             g_hoverAboutClose = false;
             g_hoverAboutUpdate = false;
+            g_hoverAboutSession = false;
+            g_hoverSessionSite = -1;
+            g_hoverSessionClose = false;
+            g_hoverSessionClear = false;
+            g_hoverSessionDone = false;
             InvalidateRect(hWnd, nullptr, FALSE);
         }
         break;
@@ -2815,7 +3046,10 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             {
             case IDM_ABOUT:
                 g_aboutVisible = !g_aboutVisible;
+                g_sessionVisible = false;
                 g_hoverAboutClose = false;
+                g_hoverAboutUpdate = false;
+                g_hoverAboutSession = false;
                 InvalidateRect(hWnd, nullptr, FALSE);
                 break;
             case IDM_EXIT:
