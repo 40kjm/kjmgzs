@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include "framework.h"
 #include "kjmgzs.h"
+#include "desktop.h"
 
 #include <cwchar>
 #include <cmath>
@@ -56,8 +57,15 @@ namespace
     constexpr int kCaptionButtonGap = 4;
     constexpr int kCaptionCloseGap = 12;
     constexpr int kCaptionButtonCount = 4;   // 0 关闭, 1 最大化, 2 最小化, 3 关于
+    constexpr UINT_PTR kDockTimerId = 2;
+    constexpr UINT_PTR kBackdropTimerId = 3;
     int g_hoverCaptionButton = -1;
     int g_pressedCaptionButton = -1;
+    int g_hoverDock = -1;
+    int g_pressedDock = -1;
+    ULONGLONG g_dockHoverStart = 0;
+    double g_dockHoverProgress = 0.0;
+    bool g_dockAnimating = false;
     // 碎片先停留 2 秒，再依次播放合成、图片缩小和标题显现。
     constexpr ULONGLONG kFragmentDisplayDelay = 2000;   //时间
     constexpr ULONGLONG kAssemblyDuration = 2200;
@@ -710,10 +718,10 @@ namespace
         graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
 
         // 半透明磨砂标题栏 + 底部分隔线
-        Gdiplus::SolidBrush captionBrush(Gdiplus::Color(220, 255, 255, 255));
+        Gdiplus::SolidBrush captionBrush(Gdiplus::Color(240, 14, 17, 23));
         graphics.FillRectangle(&captionBrush, 0.0f, 0.0f,
             static_cast<Gdiplus::REAL>(clientWidth), static_cast<Gdiplus::REAL>(kCaptionHeight));
-        Gdiplus::Pen divider(Gdiplus::Color(130, 130, 195, 235), 1.0f);
+        Gdiplus::Pen divider(Gdiplus::Color(28, 255, 255, 255), 1.0f);
         graphics.DrawLine(&divider, 0.0f, kCaptionHeight - 0.5f,
             static_cast<Gdiplus::REAL>(clientWidth), kCaptionHeight - 0.5f);
 
@@ -735,7 +743,7 @@ namespace
 
         Gdiplus::Font titleFont = MakeFont(17.0f, Gdiplus::FontStyleBold,
             L"Microsoft YaHei UI", L"SimHei");
-        Gdiplus::SolidBrush titleBrush(Gdiplus::Color(255, 22, 82, 138));
+        Gdiplus::SolidBrush titleBrush(Gdiplus::Color(255, 230, 234, 240));
         Gdiplus::StringFormat titleFormat;
         titleFormat.SetAlignment(Gdiplus::StringAlignmentNear);
         titleFormat.SetLineAlignment(Gdiplus::StringAlignmentCenter);
@@ -759,8 +767,8 @@ namespace
                 Gdiplus::GraphicsPath hoverPath;
                 AddRoundedRectPath(hoverPath, buttonBounds, 7.0f);
                 Gdiplus::Color hoverColor = isClose
-                    ? (pressed ? Gdiplus::Color(255, 214, 62, 62) : Gdiplus::Color(235, 232, 88, 88))
-                    : (pressed ? Gdiplus::Color(115, 95, 180, 235) : Gdiplus::Color(75, 110, 195, 255));
+                    ? (pressed ? Gdiplus::Color(240, 255, 95, 87) : Gdiplus::Color(225, 232, 74, 70))
+                    : (pressed ? Gdiplus::Color(115, 28, 190, 210) : Gdiplus::Color(75, 38, 155, 180));
                 Gdiplus::SolidBrush hoverBrush(hoverColor);
                 graphics.FillPath(&hoverBrush, &hoverPath);
             }
@@ -768,7 +776,7 @@ namespace
             const float centerX = (buttonBounds.X + buttonBounds.Width / 2.0f);
             const float centerY = (buttonBounds.Y + buttonBounds.Height / 2.0f);
             const Gdiplus::Color iconColor = (isClose && (hovered || pressed))
-                ? Gdiplus::Color(255, 255, 255, 255) : Gdiplus::Color(255, 45, 62, 82);
+                ? Gdiplus::Color(255, 255, 255, 255) : Gdiplus::Color(255, 165, 174, 188);
             Gdiplus::Pen iconPen(iconColor, 1.6f);
             if (isClose)
             {
@@ -807,81 +815,325 @@ namespace
         }
     }
 
+    unsigned int FragmentHash(unsigned int value);
+
+    struct BackdropStar
+    {
+        float nx;
+        float ny;
+        float radius;
+        float phase;
+    };
+
+    std::vector<BackdropStar> BuildBackdropStars()
+    {
+        std::vector<BackdropStar> stars;
+        stars.reserve(96);
+        for (unsigned int i = 0; i < 96; ++i)
+        {
+            const unsigned int h = FragmentHash(i * 2654435761u + 0x9e3779b9u);
+            const unsigned int h2 = FragmentHash(h ^ 0x85ebca6bu);
+            stars.push_back(BackdropStar{
+                static_cast<float>(h & 0xffffu) / 65535.0f,
+                static_cast<float>(h2 & 0xffffu) / 65535.0f,
+                0.7f + static_cast<float>((h >> 20) & 0x7u) * 0.22f,
+                static_cast<float>((h2 >> 18) & 0xffu) / 255.0f * 6.28318f
+            });
+        }
+        return stars;
+    }
+
+    Gdiplus::Color HexAccentColor(const std::wstring& hex)
+    {
+        if (hex.size() != 7 || hex[0] != L'#') return Gdiplus::Color(255, 18, 232, 224);
+        auto nibble = [](wchar_t c) -> int
+        {
+            if (c >= L'0' && c <= L'9') return c - L'0';
+            if (c >= L'a' && c <= L'f') return c - L'a' + 10;
+            if (c >= L'A' && c <= L'F') return c - L'A' + 10;
+            return 0;
+        };
+        return Gdiplus::Color(255,
+            nibble(hex[1]) * 16 + nibble(hex[2]),
+            nibble(hex[3]) * 16 + nibble(hex[4]),
+            nibble(hex[5]) * 16 + nibble(hex[6]));
+    }
+
+    struct DockGeometry
+    {
+        RECT capsule = {};
+        std::vector<RECT> icons;
+    };
+
+    DockGeometry GetDockGeometry(const RECT& clientRect)
+    {
+        DockGeometry geom;
+        const auto& items = kjmgzs::DesktopHost::Instance().Config().items;
+        const int pageCount = static_cast<int>(items.size());
+        const int iconSize = 48;
+        const int gap = 12;
+        const int pad = 14;
+        const int divider = 14;
+        const int count = pageCount + 1;  // 最后一个是「关于」
+        const int width = pad * 2 + count * iconSize + (count - 1) * gap + divider;
+        const int height = 72;
+        const int left = (clientRect.right - width) / 2;
+        const int top = clientRect.bottom - height - 24;
+        geom.capsule = RECT{ left, top, left + width, top + height };
+        int x = left + pad;
+        for (int i = 0; i < count; ++i)
+        {
+            if (i == pageCount)
+            {
+                x += divider;
+            }
+            geom.icons.push_back(RECT{ x, top + 12, x + iconSize, top + 12 + iconSize });
+            x += iconSize + gap;
+        }
+        return geom;
+    }
+
+    int HitTestDock(const POINT& point, const RECT& clientRect)
+    {
+        const DockGeometry geom = GetDockGeometry(clientRect);
+        for (size_t i = 0; i < geom.icons.size(); ++i)
+        {
+            const RECT& r = geom.icons[i];
+            if (point.x >= r.left - 6 && point.x <= r.right + 6 &&
+                point.y >= r.top - 12 && point.y <= r.bottom + 14)
+            {
+                return static_cast<int>(i);
+            }
+        }
+        return -1;
+    }
+
+    POINT GetDockIconCenter(int index, const RECT& clientRect)
+    {
+        const DockGeometry geom = GetDockGeometry(clientRect);
+        if (index < 0 || index >= static_cast<int>(geom.icons.size()))
+        {
+            return POINT{ clientRect.right / 2, clientRect.bottom - 60 };
+        }
+        const RECT& r = geom.icons[index];
+        return POINT{ (r.left + r.right) / 2, (r.top + r.bottom) / 2 };
+    }
+
+    void DrawGlowEllipse(Gdiplus::Graphics& graphics, float x, float y, float w, float h,
+        BYTE centerAlpha, BYTE r, BYTE g, BYTE b)
+    {
+        Gdiplus::GraphicsPath path;
+        path.AddEllipse(x, y, w, h);
+        Gdiplus::PathGradientBrush brush(&path);
+        brush.SetCenterColor(Gdiplus::Color(centerAlpha, r, g, b));
+        Gdiplus::Color surround = Gdiplus::Color(0, r, g, b);
+        INT count = 1;
+        brush.SetSurroundColors(&surround, &count);
+        graphics.FillEllipse(&brush, x, y, w, h);
+    }
+
     void DrawStudioContent(Gdiplus::Graphics& graphics, const RECT& clientRect)
     {
         graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
         const int width = clientRect.right;
         const int height = clientRect.bottom - kCaptionHeight;
-        if (width <= 0 || height <= 0)
+        if (width <= 0 || height <= 0) return;
+
+        const ULONGLONG now = GetTickCount64();
+        const float breath = 0.82f + 0.18f * static_cast<float>(
+            std::sin(static_cast<double>(now) / 1900.0));
+        const float contentTop = static_cast<float>(kCaptionHeight);
+
+        // 深黑底 + 呼吸青光 + 一抹暖金（Gandi 视觉语言）
+        Gdiplus::SolidBrush baseBrush(Gdiplus::Color(255, 7, 8, 11));
+        graphics.FillRectangle(&baseBrush, 0.0f, contentTop,
+            static_cast<Gdiplus::REAL>(width), static_cast<Gdiplus::REAL>(height));
+
+        Gdiplus::RectF bodyRect(0.0f, contentTop,
+            static_cast<Gdiplus::REAL>(width), static_cast<Gdiplus::REAL>(height));
+        graphics.SetClip(bodyRect);
+
+        DrawGlowEllipse(graphics, width * 0.5f - 520.0f, contentTop - 380.0f,
+            1040.0f, 760.0f, static_cast<BYTE>(46 * breath), 18, 232, 224);
+        DrawGlowEllipse(graphics, width * 0.72f - 260.0f, contentTop - 120.0f,
+            520.0f, 420.0f, static_cast<BYTE>(14 * breath), 255, 230, 0);
+        DrawGlowEllipse(graphics, width * 0.14f - 220.0f, contentTop + height * 0.55f,
+            440.0f, 340.0f, 14, 45, 130, 255);
+
+        // 64px 极淡网格，向下渐隐
+        const int gridHeight = (std::min)(760, height);
+        for (int band = 0; band < 12; ++band)
         {
-            return;
+            const float fade = 1.0f - static_cast<float>(band) / 12.0f;
+            const BYTE alpha = static_cast<BYTE>(9 * fade * fade);
+            if (alpha == 0) continue;
+            Gdiplus::Pen pen(Gdiplus::Color(alpha, 255, 255, 255), 1.0f);
+            const float y0 = contentTop + gridHeight * band / 12;
+            const float y1 = contentTop + gridHeight * (band + 1) / 12;
+            for (int gx = (width / 2) % 64; gx < width; gx += 64)
+            {
+                graphics.DrawLine(&pen, static_cast<float>(gx), y0, static_cast<float>(gx), y1);
+            }
+            for (int gy = static_cast<int>(y0); gy < y1; gy += 64)
+            {
+                graphics.DrawLine(&pen, 0.0f, static_cast<float>(gy),
+                    static_cast<float>(width), static_cast<float>(gy));
+            }
         }
 
-        const int cardHeight = height * 42 / 100;
-        const double aspect = g_picture != nullptr && g_picture->GetHeight() > 0
-            ? static_cast<double>(g_picture->GetWidth()) / g_picture->GetHeight() : 1.0;
-        int cardWidth = static_cast<int>(cardHeight * aspect);
-        if (cardWidth > width * 55 / 100)
+        // 星点
+        static const std::vector<BackdropStar> stars = BuildBackdropStars();
+        for (const BackdropStar& star : stars)
         {
-            cardWidth = width * 55 / 100;
-        }
-        const int pictureHeight = g_picture != nullptr && g_picture->GetWidth() > 0
-            ? static_cast<int>(cardWidth / aspect) : cardHeight;
-        const int cardTop = kCaptionHeight + (height - pictureHeight - 86) / 2;
-        const int cardLeft = (width - cardWidth) / 2;
-        if (cardTop <= kCaptionHeight || cardWidth <= 0 || pictureHeight <= 0)
-        {
-            return;
+            const double twinkle = 0.45 + 0.55 * std::sin(
+                static_cast<double>(now) / 1100.0 + star.phase);
+            const BYTE alpha = static_cast<BYTE>((std::max)(20.0, 165.0 * twinkle));
+            Gdiplus::SolidBrush dot(Gdiplus::Color(alpha, 205, 245, 255));
+            graphics.FillEllipse(&dot, star.nx * width - star.radius,
+                contentTop + star.ny * height - star.radius,
+                star.radius * 2.0f, star.radius * 2.0f);
         }
 
-        // 柔和阴影 + 半透明白色玻璃卡片
-        const Gdiplus::RectF shadowRect(static_cast<Gdiplus::REAL>(cardLeft + 6),
-            static_cast<Gdiplus::REAL>(cardTop + 8),
-            static_cast<Gdiplus::REAL>(cardWidth), static_cast<Gdiplus::REAL>(pictureHeight));
-        Gdiplus::GraphicsPath shadowPath;
-        AddRoundedRectPath(shadowPath, shadowRect, 18.0f);
-        Gdiplus::SolidBrush shadowBrush(Gdiplus::Color(45, 60, 140, 195));
-        graphics.FillPath(&shadowBrush, &shadowPath);
-
-        const Gdiplus::RectF cardRect(static_cast<Gdiplus::REAL>(cardLeft),
-            static_cast<Gdiplus::REAL>(cardTop),
-            static_cast<Gdiplus::REAL>(cardWidth), static_cast<Gdiplus::REAL>(pictureHeight));
-        Gdiplus::GraphicsPath cardPath;
-        AddRoundedRectPath(cardPath, cardRect, 18.0f);
-        Gdiplus::SolidBrush cardBrush(Gdiplus::Color(205, 255, 255, 255));
-        graphics.FillPath(&cardBrush, &cardPath);
-        Gdiplus::Pen cardPen(Gdiplus::Color(140, 145, 210, 245), 1.2f);
-        graphics.DrawPath(&cardPen, &cardPath);
-        if (g_picture != nullptr && g_picture->GetLastStatus() == Gdiplus::Ok)
-        {
-            graphics.DrawImage(g_picture, cardLeft, cardTop, cardWidth, pictureHeight);
-        }
-
-        Gdiplus::FontFamily titleFamily(L"华文行楷");
-        const bool hasCalligraphy = titleFamily.GetLastStatus() == Gdiplus::Ok
-            && titleFamily.IsAvailable();
-        Gdiplus::Font titleFont = hasCalligraphy
-            ? Gdiplus::Font(&titleFamily, 38.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel)
-            : MakeFont(34.0f, Gdiplus::FontStyleBold, L"Microsoft YaHei UI", L"SimHei");
-        Gdiplus::SolidBrush titleBrush(Gdiplus::Color(255, 20, 145, 225));
+        // 中央品牌区
         Gdiplus::StringFormat centerFormat;
         centerFormat.SetAlignment(Gdiplus::StringAlignmentCenter);
         centerFormat.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        const int titleY = cardTop + pictureHeight + 14;
-        graphics.DrawString(L"科技喵工作室", 6, &titleFont,
-            Gdiplus::RectF(0.0f, static_cast<Gdiplus::REAL>(titleY),
-                static_cast<Gdiplus::REAL>(width), 52.0f),
-            &centerFormat, &titleBrush);
 
-        const wchar_t subtitle[] = L"KJMGZS  ·  科技喵工作室";
-        Gdiplus::Font subFont = MakeFont(12.0f, Gdiplus::FontStyleRegular,
-            L"Segoe UI", L"Arial");
-        Gdiplus::SolidBrush subBrush(Gdiplus::Color(210, 70, 125, 170));
-        graphics.DrawString(subtitle, static_cast<INT>(std::wcslen(subtitle)), &subFont,
-            Gdiplus::RectF(0.0f, static_cast<Gdiplus::REAL>(titleY + 46),
-                static_cast<Gdiplus::REAL>(width), 24.0f),
-            &centerFormat, &subBrush);
+        const float centerY = contentTop + height * 0.40f;
+        const Gdiplus::RectF pillRect(width * 0.5f - 118.0f, centerY - 108.0f, 236.0f, 30.0f);
+        Gdiplus::GraphicsPath pillPath;
+        AddRoundedRectPath(pillPath, pillRect, 15.0f);
+        Gdiplus::SolidBrush pillFill(Gdiplus::Color(28, 255, 255, 255));
+        Gdiplus::Pen pillPen(Gdiplus::Color(70, 255, 255, 255), 1.0f);
+        graphics.FillPath(&pillFill, &pillPath);
+        graphics.DrawPath(&pillPen, &pillPath);
+        Gdiplus::SolidBrush liveDot(Gdiplus::Color(255, 18, 232, 224));
+        graphics.FillEllipse(&liveDot, pillRect.X + 16.0f, pillRect.Y + 11.5f, 7.0f, 7.0f);
+        Gdiplus::Font pillFont = MakeFont(12.0f, Gdiplus::FontStyleRegular,
+            L"Microsoft YaHei UI", L"Segoe UI");
+        Gdiplus::SolidBrush pillText(Gdiplus::Color(220, 200, 205, 214));
+        Gdiplus::StringFormat pillFormat;
+        pillFormat.SetAlignment(Gdiplus::StringAlignmentCenter);
+        pillFormat.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        graphics.DrawString(L"KJMGZS  ·  WEB WORKSPACE", -1, &pillFont,
+            Gdiplus::RectF(pillRect.X + 20.0f, pillRect.Y, pillRect.Width - 24.0f, pillRect.Height),
+            &pillFormat, &pillText);
+
+        Gdiplus::Font titleFont = MakeFont(54.0f, Gdiplus::FontStyleBold,
+            L"Microsoft YaHei UI", L"SimHei");
+        Gdiplus::RectF titleRect(0.0f, centerY - 60.0f,
+            static_cast<Gdiplus::REAL>(width), 78.0f);
+        Gdiplus::SolidBrush titleShadow(Gdiplus::Color(110, 0, 0, 0));
+        graphics.DrawString(L"科技喵工作室", 6, &titleFont,
+            Gdiplus::RectF(0.0f, titleRect.Y + 3.0f, titleRect.Width, titleRect.Height),
+            &centerFormat, &titleShadow);
+        Gdiplus::SolidBrush titleBrush(Gdiplus::Color(255, 238, 240, 245));
+        graphics.DrawString(L"科技喵工作室", 6, &titleFont, titleRect, &centerFormat, &titleBrush);
+
+        Gdiplus::Font subFont = MakeFont(15.0f, Gdiplus::FontStyleRegular,
+            L"Microsoft YaHei UI", L"Segoe UI");
+        Gdiplus::SolidBrush subBrush(Gdiplus::Color(170, 149, 156, 171));
+        graphics.DrawString(L"点击下方图标打开内嵌网页窗口 · 自由拖拽、缩放、层叠", -1,
+            &subFont, Gdiplus::RectF(0.0f, centerY + 26.0f,
+                static_cast<Gdiplus::REAL>(width), 32.0f), &centerFormat, &subBrush);
+
+        // 底部 Dock
+        const DockGeometry dock = GetDockGeometry(clientRect);
+        const Gdiplus::RectF dockRect(static_cast<float>(dock.capsule.left),
+            static_cast<float>(dock.capsule.top),
+            static_cast<float>(dock.capsule.right - dock.capsule.left),
+            static_cast<float>(dock.capsule.bottom - dock.capsule.top));
+
+        Gdiplus::GraphicsPath shadowPath;
+        Gdiplus::RectF shadowRect(dockRect.X + 4.0f, dockRect.Y + 10.0f, dockRect.Width, dockRect.Height);
+        AddRoundedRectPath(shadowPath, shadowRect, 22.0f);
+        Gdiplus::SolidBrush shadowFill(Gdiplus::Color(130, 0, 0, 0));
+        graphics.FillPath(&shadowFill, &shadowPath);
+
+        Gdiplus::GraphicsPath dockPath;
+        AddRoundedRectPath(dockPath, dockRect, 22.0f);
+        Gdiplus::SolidBrush dockFill(Gdiplus::Color(215, 14, 17, 23));
+        Gdiplus::Pen dockPen(Gdiplus::Color(42, 255, 255, 255), 1.0f);
+        graphics.FillPath(&dockFill, &dockPath);
+        graphics.DrawPath(&dockPen, &dockPath);
+        Gdiplus::Pen topEdge(Gdiplus::Color(90, 18, 232, 224), 1.0f);
+        graphics.DrawLine(&topEdge, dockRect.X + dockRect.Width * 0.2f, dockRect.Y + 0.5f,
+            dockRect.X + dockRect.Width * 0.8f, dockRect.Y + 0.5f);
+
+        const auto& items = kjmgzs::DesktopHost::Instance().Config().items;
+        const int pageCount = static_cast<int>(items.size());
+        if (pageCount < static_cast<int>(dock.icons.size()))
+        {
+            const RECT& a = dock.icons[pageCount - 1];
+            const RECT& b = dock.icons[pageCount];
+            Gdiplus::Pen sep(Gdiplus::Color(45, 255, 255, 255), 1.0f);
+            graphics.DrawLine(&sep, static_cast<float>((a.right + b.left) / 2),
+                static_cast<float>(dock.capsule.top + 18),
+                static_cast<float>((a.right + b.left) / 2),
+                static_cast<float>(dock.capsule.bottom - 18));
+        }
+
+        for (int i = 0; i < static_cast<int>(dock.icons.size()); ++i)
+        {
+            const RECT& base = dock.icons[i];
+            const double hoverAmount = (i == g_hoverDock) ? g_dockHoverProgress : 0.0;
+            const float scale = static_cast<float>(1.0 + 0.18 * hoverAmount);
+            const float lift = static_cast<float>(8.0 * hoverAmount);
+            const float cx = static_cast<float>((base.left + base.right) / 2);
+            const float cy = static_cast<float>((base.top + base.bottom) / 2) - lift;
+            const float size = static_cast<float>(base.right - base.left) * scale;
+            const Gdiplus::RectF iconRect(cx - size / 2.0f, cy - size / 2.0f, size, size);
+
+            Gdiplus::Color accent = (i < pageCount)
+                ? HexAccentColor(items[i].accent) : Gdiplus::Color(255, 165, 175, 190);
+            Gdiplus::Color dark = Gdiplus::Color(255, 16, 22, 32);
+            Gdiplus::GraphicsPath iconPath;
+            AddRoundedRectPath(iconPath, iconRect, size * 0.28f);
+            Gdiplus::LinearGradientBrush iconBrush(iconRect, accent, dark, 45.0f);
+            graphics.FillPath(&iconBrush, &iconPath);
+            Gdiplus::Pen iconPen(Gdiplus::Color(60, 255, 255, 255), 1.0f);
+            graphics.DrawPath(&iconPen, &iconPath);
+
+            Gdiplus::Font glyphFont = MakeFont(22.0f * scale, Gdiplus::FontStyleBold,
+                L"Microsoft YaHei UI", L"Segoe UI");
+            Gdiplus::SolidBrush glyphBrush(Gdiplus::Color(255, 255, 255, 255));
+            graphics.DrawString(i < pageCount ? items[i].glyph.c_str() : L"i",
+                i < pageCount ? static_cast<int>(items[i].glyph.size()) : 1,
+                &glyphFont, iconRect, &centerFormat, &glyphBrush);
+
+            if (i < pageCount && (kjmgzs::DesktopHost::Instance().IsOpen(i) || i == g_hoverDock))
+            {
+                const Gdiplus::Color dotColor = kjmgzs::DesktopHost::Instance().IsOpen(i)
+                    ? Gdiplus::Color(255, 18, 232, 224) : Gdiplus::Color(120, 200, 210, 225);
+                Gdiplus::SolidBrush dot(dotColor);
+                graphics.FillEllipse(&dot, cx - 2.5f,
+                    static_cast<float>(dock.capsule.bottom - 9), 5.0f, 5.0f);
+            }
+
+            if (hoverAmount > 0.05)
+            {
+                const std::wstring label = (i < pageCount)
+                    ? items[i].title : L"关于科技喵工作室";
+                Gdiplus::Font labelFont = MakeFont(12.0f, Gdiplus::FontStyleRegular,
+                    L"Microsoft YaHei UI", L"Segoe UI");
+                Gdiplus::RectF labelRect(cx - 72.0f, dockRect.Y - 38.0f - lift, 144.0f, 26.0f);
+                Gdiplus::GraphicsPath labelPath;
+                AddRoundedRectPath(labelPath, labelRect, 13.0f);
+                Gdiplus::SolidBrush labelFill(Gdiplus::Color(
+                    static_cast<BYTE>(230 * hoverAmount), 22, 26, 34));
+                Gdiplus::Pen labelPen(Gdiplus::Color(
+                    static_cast<BYTE>(80 * hoverAmount), 255, 255, 255), 1.0f);
+                graphics.FillPath(&labelFill, &labelPath);
+                graphics.DrawPath(&labelPen, &labelPath);
+                Gdiplus::SolidBrush labelText(Gdiplus::Color(
+                    static_cast<BYTE>(255 * hoverAmount), 238, 240, 245));
+                graphics.DrawString(label.c_str(), static_cast<int>(label.size()),
+                    &labelFont, labelRect, &centerFormat, &labelText);
+            }
+        }
+
+        graphics.ResetClip();
     }
 
     bool LoadContentImages(HINTERNET session, const ServerConfig& config,
@@ -1555,6 +1807,22 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
         return 1;
     }
 
+    // 后端可下发窗口清单（本地 windows.json 优先）；失败则沿用内置占位页。
+    {
+        HttpResult response;
+        if (HttpRequest(g_httpSession, serverConfig, L"GET", L"/api/windows", "", response)
+            && response.status == 200)
+        {
+            const std::string json(reinterpret_cast<const char*>(response.body.data()),
+                response.body.size());
+            kjmgzs::DesktopConfig remoteConfig;
+            if (kjmgzs::ParseWindowsConfig(json, remoteConfig))
+            {
+                kjmgzs::DesktopHost::Instance().SetRemoteConfig(remoteConfig);
+            }
+        }
+    }
+
     if (!ShowPasswordDialog(hInstance, g_httpSession, serverConfig))
     {
         if (g_httpSession != nullptr)
@@ -1654,8 +1922,15 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow)
 
    const DWORD mainWindowStyle = WS_OVERLAPPED | WS_THICKFRAME
        | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+   MONITORINFO monitorInfo{ sizeof(monitorInfo) };
+   GetMonitorInfoW(MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY), &monitorInfo);
+   const RECT& work = monitorInfo.rcWork;
+   const int mainWidth = (std::min)(1200, static_cast<int>(work.right - work.left - 80));
+   const int mainHeight = (std::min)(760, static_cast<int>(work.bottom - work.top - 100));
+   const int mainLeft = static_cast<int>(work.left + (work.right - work.left - mainWidth) / 2);
+   const int mainTop = static_cast<int>(work.top + (work.bottom - work.top - mainHeight) / 2);
    g_mainWindow = CreateWindowW(szWindowClass, szTitle, mainWindowStyle,
-      CW_USEDEFAULT, 0, CW_USEDEFAULT, 0, nullptr, nullptr, hInstance, nullptr);
+      mainLeft, mainTop, mainWidth, mainHeight, nullptr, nullptr, hInstance, nullptr);
 
    if (!g_mainWindow)
    {
@@ -1693,6 +1968,9 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow)
    SetTimer(g_animationWindow, kAnimationTimerId, 16, nullptr);
    ShowWindow(g_animationWindow, SW_SHOW);
    UpdateWindow(g_animationWindow);
+
+   kjmgzs::DesktopHost::Instance().Initialize(hInstance, g_mainWindow);
+   SetTimer(g_mainWindow, kBackdropTimerId, 120, nullptr);
 
    return TRUE;
 }
@@ -1750,13 +2028,26 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                 g_hoverCaptionButton = hoverButton;
                 InvalidateRect(hWnd, nullptr, FALSE);
             }
+            const int hoverDock = HitTestDock(point, clientRect);
+            if (hoverDock != g_hoverDock)
+            {
+                g_hoverDock = hoverDock;
+                g_dockHoverStart = GetTickCount64();
+                g_dockAnimating = true;
+                SetTimer(hWnd, kDockTimerId, 16, nullptr);
+            }
         }
         break;
     case WM_MOUSELEAVE:
-        if (hWnd == g_mainWindow && g_hoverCaptionButton != -1)
+        if (hWnd == g_mainWindow)
         {
-            g_hoverCaptionButton = -1;
-            InvalidateRect(hWnd, nullptr, FALSE);
+            if (g_hoverCaptionButton != -1 || g_hoverDock != -1)
+            {
+                g_hoverCaptionButton = -1;
+                g_hoverDock = -1;
+                g_dockAnimating = true;
+                SetTimer(hWnd, kDockTimerId, 16, nullptr);
+            }
         }
         break;
     case WM_LBUTTONDOWN:
@@ -1771,6 +2062,13 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                 g_pressedCaptionButton = button;
                 SetCapture(hWnd);
                 InvalidateRect(hWnd, nullptr, FALSE);
+                return 0;
+            }
+            const int dockItem = HitTestDock(point, clientRect);
+            if (dockItem >= 0)
+            {
+                g_pressedDock = dockItem;
+                SetCapture(hWnd);
                 return 0;
             }
             if (point.y >= 0 && point.y < kCaptionHeight)
@@ -1799,6 +2097,32 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         }
         break;
     case WM_LBUTTONUP:
+        if (hWnd == g_mainWindow && g_pressedDock >= 0)
+        {
+            POINT point = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
+            RECT clientRect;
+            GetClientRect(hWnd, &clientRect);
+            const int pressed = g_pressedDock;
+            g_pressedDock = -1;
+            if (GetCapture() == hWnd) ReleaseCapture();
+            if (HitTestDock(point, clientRect) == pressed)
+            {
+                const int pageCount = static_cast<int>(
+                    kjmgzs::DesktopHost::Instance().Config().items.size());
+                if (pressed < pageCount)
+                {
+                    const POINT center = GetDockIconCenter(pressed, clientRect);
+                    POINT screenCenter = center;
+                    ClientToScreen(hWnd, &screenCenter);
+                    kjmgzs::DesktopHost::Instance().Activate(pressed, screenCenter);
+                }
+                else
+                {
+                    DialogBox(hInst, MAKEINTRESOURCE(IDD_ABOUTBOX), hWnd, About);
+                }
+            }
+            return 0;
+        }
         if (hWnd == g_mainWindow && g_pressedCaptionButton >= 0)
         {
             POINT point = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
@@ -1840,6 +2164,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
     case WM_CLOSE:
         if (hWnd == g_mainWindow)
         {
+            kjmgzs::DesktopHost::Instance().CloseAll();
             if (g_closeAnimationActive)
             {
                 return 0;
@@ -1914,6 +2239,32 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         }
         break;
     case WM_TIMER:
+        if (hWnd == g_mainWindow && wParam == kDockTimerId)
+        {
+            const double elapsed = static_cast<double>(GetTickCount64() - g_dockHoverStart);
+            const double target = (g_hoverDock >= 0) ? 1.0 : 0.0;
+            const double step = elapsed / 160.0;
+            if (g_dockHoverProgress < target)
+            {
+                g_dockHoverProgress = (std::min)(target, g_dockHoverProgress + step);
+            }
+            else
+            {
+                g_dockHoverProgress = (std::max)(target, g_dockHoverProgress - step);
+            }
+            InvalidateRect(hWnd, nullptr, FALSE);
+            if (g_dockHoverProgress == target)
+            {
+                KillTimer(hWnd, kDockTimerId);
+                g_dockAnimating = false;
+            }
+            return 0;
+        }
+        if (hWnd == g_mainWindow && wParam == kBackdropTimerId)
+        {
+            InvalidateRect(hWnd, nullptr, FALSE);
+            return 0;
+        }
         if (wParam == kAnimationTimerId && hWnd == g_animationWindow)
         {
             if (g_closeAnimationActive)
@@ -2026,6 +2377,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         return 1;
     case WM_DESTROY:
         KillTimer(hWnd, kAnimationTimerId);
+        KillTimer(hWnd, kDockTimerId);
+        KillTimer(hWnd, kBackdropTimerId);
         if (hWnd == g_animationWindow)
         {
             g_animationWindow = nullptr;
@@ -2036,6 +2389,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             delete g_closeSnapshot;
             g_closeSnapshot = nullptr;
             g_mainWindow = nullptr;
+            kjmgzs::DesktopHost::Instance().Shutdown();
             PostQuitMessage(0);
         }
         break;

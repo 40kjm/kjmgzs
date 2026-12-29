@@ -24,6 +24,12 @@ Release/
 *.VC.opendb
 kjmgzs/x64/
 
+# WebView2 运行库与导入库需要随源码入库（覆盖上面的 x64/ 规则）
+!kjmgzs/webview2/x64/
+!kjmgzs/webview2/x86/
+!kjmgzs/webview2/x64/WebView2Loader.dll
+!kjmgzs/webview2/x86/WebView2Loader.dll
+
 # 打包产物与中间文件
 installer-output/
 installer-assets/bootstrap/payload/

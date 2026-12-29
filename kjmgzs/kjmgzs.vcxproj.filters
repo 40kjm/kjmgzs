@@ -27,11 +27,25 @@
     <ClInclude Include="kjmgzs.h">
       <Filter>头文件</Filter>
     </ClInclude>
+    <ClInclude Include="desktop.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="kjmgzs.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
+    <ClCompile Include="desktop.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="webview2\WebView2.h" />
+    <None Include="webview2\EventToken.h" />
+    <None Include="webview2\x64\WebView2Loader.dll.lib" />
+    <None Include="webview2\x86\WebView2Loader.dll.lib" />
+    <None Include="webview2\x64\WebView2Loader.dll" />
+    <None Include="webview2\x86\WebView2Loader.dll" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="kjmgzs.rc">

@@ -7,6 +7,7 @@
 接口：
   GET  /api/health             健康检查
   GET  /api/info               内容清单（名称、大小、sha256）
+  GET  /api/windows            内嵌网页窗口清单（windows.json）
   GET  /api/content/<name>     分发内容文件（按 sha256 支持 ETag/304）
   POST /api/verify             口令校验，通过返回 HMAC 令牌
 """
@@ -139,6 +140,15 @@ class Handler(BaseHTTPRequestHandler):
                 "tokenTtl": TOKEN_TTL,
                 "content": content_entries(),
             })
+        elif route == "/api/windows":
+            windows_file = CONTENT_DIR / "windows.json"
+            if not windows_file.is_file():
+                self.send_error_json(404, "窗口清单不存在")
+                return
+            try:
+                self.send_json(200, json.loads(windows_file.read_text(encoding="utf-8")))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self.send_error_json(500, "窗口清单格式错误")
         elif route.startswith("/api/content/"):
             name = urllib.parse.unquote(route[len("/api/content/"):])
             self.serve_content(name)

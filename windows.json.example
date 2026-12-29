@@ -1,0 +1,9 @@
+{
+  "windowWidth": 940,
+  "windowHeight": 600,
+  "items": [
+    { "id": "home", "title": "工作室首页", "url": "", "accent": "#12e8e0", "glyph": "喵", "subtitle": "工作台总览与快速入口" },
+    { "id": "docs", "title": "内容中心", "url": "", "accent": "#6aa9ff", "glyph": "文", "subtitle": "项目资料与内容浏览" },
+    { "id": "lab", "title": "实验室", "url": "", "accent": "#ffc46b", "glyph": "验", "subtitle": "效果预览与交互测试" }
+  ]
+}

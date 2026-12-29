@@ -41,7 +41,8 @@ if (-not $resourceCompiler) {
 
 $appExe = Join-Path $root 'kjmgzs\x64\Release\kjmgzs.exe'
 $appIcon = Join-Path $root 'kjmgzs\kjmgzs.ico'
-foreach ($requiredPath in @($appExe, $appIcon)) {
+$webViewLoader = Join-Path $root 'kjmgzs\webview2\x64\WebView2Loader.dll'
+foreach ($requiredPath in @($appExe, $appIcon, $webViewLoader)) {
 	if (-not (Test-Path $requiredPath)) {
 		throw "Required packaging input is missing: $requiredPath"
 	}
@@ -52,11 +53,13 @@ if (Test-Path $payloadDir) {
 }
 New-Item -ItemType Directory -Path $payloadDir -Force | Out-Null
 New-Item -ItemType Directory -Path $outputDir -Force | Out-Null
-Copy-Item -LiteralPath $appExe -Destination $payloadDir -Force
+Copy-Item -LiteralPath $appExe, $webViewLoader -Destination $payloadDir -Force
 Copy-Item -LiteralPath (Join-Path $bootstrapDir 'install.ps1'), (Join-Path $bootstrapDir 'uninstall.ps1') -Destination $payloadDir -Force
-$localServerConfig = Join-Path $root 'server.txt'
-if (Test-Path $localServerConfig) {
-	Copy-Item -LiteralPath $localServerConfig -Destination $payloadDir -Force
+foreach ($optionalName in @('server.txt', 'windows.json')) {
+	$optionalPath = Join-Path $root $optionalName
+	if (Test-Path $optionalPath) {
+		Copy-Item -LiteralPath $optionalPath -Destination $payloadDir -Force
+	}
 }
 Copy-Item -LiteralPath $appIcon -Destination (Join-Path $bootstrapDir 'setup.ico') -Force
 
@@ -141,7 +144,7 @@ try {
 
 $extractedDir = Join-Path $verifyDir 'files'
 Expand-Archive -LiteralPath (Join-Path $verifyDir 'payload.zip') -DestinationPath $extractedDir -Force
-foreach ($requiredName in @('kjmgzs.exe', 'install.ps1', 'uninstall.ps1')) {
+foreach ($requiredName in @('kjmgzs.exe', 'WebView2Loader.dll', 'install.ps1', 'uninstall.ps1')) {
 	if (-not (Test-Path (Join-Path $extractedDir $requiredName))) {
 		throw "Installer payload is missing $requiredName."
 	}
@@ -152,7 +155,14 @@ if ($null -eq $setupIcon -or $setupIcon.Size.Width -ne 32) {
 	throw 'The application icon is missing from the installer.'
 }
 
-Compress-Archive -Path $appExe -DestinationPath $portablePath -CompressionLevel Optimal -Force
+$portableItems = @($appExe, $webViewLoader)
+foreach ($optionalName in @('server.txt', 'windows.json')) {
+	$optionalPath = Join-Path $root $optionalName
+	if (Test-Path $optionalPath) {
+		$portableItems += $optionalPath
+	}
+}
+Compress-Archive -Path $portableItems -DestinationPath $portablePath -CompressionLevel Optimal -Force
 Remove-Item -LiteralPath $verifyDir -Recurse -Force
 Remove-Item -LiteralPath $archivePath -Force
 Remove-Item -LiteralPath $payloadDir -Recurse -Force

@@ -35,11 +35,13 @@ if ($existingInstall) {
 }
 
 New-Item -ItemType Directory -Path $installDir -Force | Out-Null
-Get-ChildItem -LiteralPath $sourceDir -File | Where-Object { $_.Extension -eq '.exe' } | Copy-Item -Destination $installDir -Force
+Get-ChildItem -LiteralPath $sourceDir -File | Where-Object { $_.Extension -in '.exe', '.dll' } | Copy-Item -Destination $installDir -Force
 Copy-Item -LiteralPath (Join-Path $sourceDir 'uninstall.ps1') -Destination $installDir -Force
-$serverConfig = Join-Path $sourceDir 'server.txt'
-if (Test-Path $serverConfig) {
-	Copy-Item -LiteralPath $serverConfig -Destination $installDir -Force
+foreach ($optionalName in @('server.txt', 'windows.json')) {
+	$optionalPath = Join-Path $sourceDir $optionalName
+	if (Test-Path $optionalPath) {
+		Copy-Item -LiteralPath $optionalPath -Destination $installDir -Force
+	}
 }
 
 New-Item -ItemType Directory -Path $startMenuDir -Force | Out-Null
@@ -61,7 +63,7 @@ $desktopShortcut.Save()
 
 New-Item -Path $uninstallKeyPath -Force | Out-Null
 Set-ItemProperty -Path $uninstallKeyPath -Name 'DisplayName' -Value 'kjmgzs'
-Set-ItemProperty -Path $uninstallKeyPath -Name 'DisplayVersion' -Value '1.0.0'
+Set-ItemProperty -Path $uninstallKeyPath -Name 'DisplayVersion' -Value '1.1.0'
 Set-ItemProperty -Path $uninstallKeyPath -Name 'Publisher' -Value 'kjmgzs Studio'
 Set-ItemProperty -Path $uninstallKeyPath -Name 'InstallLocation' -Value $installDir
 Set-ItemProperty -Path $uninstallKeyPath -Name 'DisplayIcon' -Value (Join-Path $installDir 'kjmgzs.exe')
