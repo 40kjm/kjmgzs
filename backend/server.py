@@ -7,6 +7,7 @@
 接口：
   GET  /api/health             健康检查
   GET  /api/info               内容清单（名称、大小、sha256）
+  GET  /api/update             最新版本与更新包元数据（供客户端静默自动更新）
   GET  /api/windows            内嵌网页窗口清单（windows.json）
   GET  /api/content/<name>     分发内容文件（按 sha256 支持 ETag/304）
   POST /api/verify             口令校验，通过返回 HMAC 令牌
@@ -67,6 +68,38 @@ def content_entries():
             "url": "/api/content/" + urllib.parse.quote(name),
         })
     return result
+
+
+def update_info():
+    version = CONFIG.get("version", "")
+    if not version:
+        return None
+    asset = CONFIG.get("updateAsset", "")
+    if asset not in CONTENT:
+        asset = next(
+            (name for name in CONTENT if "便携版" in name and name.lower().endswith(".zip")),
+            None,
+        )
+    if asset not in CONTENT:
+        asset = next(
+            (name for name in CONTENT if "setup" in name.lower() and name.lower().endswith(".exe")),
+            None,
+        )
+    if not asset:
+        return None
+    path = CONTENT_DIR / asset
+    if not path.is_file():
+        return None
+    return {
+        "ok": True,
+        "appName": CONFIG.get("appName", "科技喵工作室"),
+        "version": version,
+        "notes": CONFIG.get("releaseNotes", ""),
+        "asset": asset,
+        "url": "/api/content/" + urllib.parse.quote(asset),
+        "size": path.stat().st_size,
+        "sha256": file_sha256(path),
+    }
 
 
 def make_token():
@@ -140,6 +173,12 @@ class Handler(BaseHTTPRequestHandler):
                 "tokenTtl": TOKEN_TTL,
                 "content": content_entries(),
             })
+        elif route == "/api/update":
+            info = update_info()
+            if info is None:
+                self.send_error_json(404, "暂无可用更新")
+            else:
+                self.send_json(200, info)
         elif route == "/api/windows":
             windows_file = CONTENT_DIR / "windows.json"
             if not windows_file.is_file():

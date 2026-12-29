@@ -9,6 +9,7 @@
 #include "kjmgzs.h"
 #include "desktop.h"
 
+#include <atomic>
 #include <cwchar>
 #include <cmath>
 #include <cstdint>
@@ -16,18 +17,22 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <new>
 #include <sstream>
 #include <string>
 #include <vector>
+#include <process.h>
 #include <objidl.h>
 #include <gdiplus.h>
 #include <winhttp.h>
 #include <shellapi.h>
+#include <bcrypt.h>
 
 #pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "bcrypt.lib")
 
 #define MAX_LOADSTRING 100
 
@@ -47,7 +52,11 @@ namespace
     // 默认不内置线上部署地址或分享码；通过 --server= / KJMGZS_SERVER / exe 同目录 server.txt 配置。
     constexpr wchar_t kDefaultServerUrl[] = L"";
     constexpr wchar_t kDefaultShareCode[] = L"";
+    constexpr wchar_t kAppVersion[] = L"1.2.0";
     constexpr DWORD kHttpTimeoutMs = 12000;
+    constexpr DWORD kUpdateHttpTimeoutMs = 60000;
+    constexpr DWORD kUpdateStartDelayMs = 5000;
+    constexpr DWORD kUpdateCheckIntervalMs = 30 * 60 * 1000;
     constexpr size_t kMaxHttpBodyBytes = 4u * 1024u * 1024u;
     constexpr int kPasswordEditId = IDC_PASSWORD_EDIT;
     constexpr UINT_PTR kAnimationTimerId = 1;
@@ -59,10 +68,19 @@ namespace
     constexpr int kCaptionButtonCount = 4;   // 0 关闭, 1 最大化, 2 最小化, 3 关于
     constexpr UINT_PTR kDockTimerId = 2;
     constexpr UINT_PTR kBackdropTimerId = 3;
+    constexpr UINT_PTR kUpdateTimerId = 4;
     int g_hoverCaptionButton = -1;
     int g_pressedCaptionButton = -1;
     int g_hoverDock = -1;
     int g_pressedDock = -1;
+    bool g_hoverAboutUpdate = false;
+    ULONGLONG g_updateLastCheck = 0;
+    std::atomic<int> g_updateState{ 0 };
+    std::atomic<bool> g_updateBusy{ false };
+    bool g_updateDotVisible = false;
+    std::mutex g_updateTextMutex;
+    std::wstring g_updateVersion;
+    std::wstring g_updateStatus = L"自动更新已开启";
     ULONGLONG g_dockHoverStart = 0;
     double g_dockHoverProgress = 0.0;
     bool g_dockAnimating = false;
@@ -129,6 +147,19 @@ namespace
         RateLimited,
         NetworkError
     };
+
+    enum class UpdateState
+    {
+        Idle = 0,
+        Checking = 1,
+        Available = 2,
+        Downloading = 3,
+        Applying = 4,
+        UpToDate = 5,
+        Failed = 6
+    };
+
+    ServerConfig g_serverConfig;
 
     std::wstring ToLowerAscii(std::wstring value)
     {
@@ -373,7 +404,8 @@ namespace
 
     bool HttpRequest(HINTERNET session, const ServerConfig& config,
         const std::wstring& method, const std::wstring& apiPath,
-        const std::string& requestBody, HttpResult& result)
+        const std::string& requestBody, HttpResult& result,
+        DWORD timeoutMs = kHttpTimeoutMs)
     {
         result = HttpResult{};
         HINTERNET connection = WinHttpConnect(session, config.host.c_str(), config.port, 0);
@@ -387,7 +419,7 @@ namespace
             return false;
         }
 
-        DWORD timeout = kHttpTimeoutMs;
+        DWORD timeout = timeoutMs;
         WinHttpSetOption(request, WINHTTP_OPTION_CONNECT_TIMEOUT, &timeout, sizeof(timeout));
         WinHttpSetOption(request, WINHTTP_OPTION_SEND_TIMEOUT, &timeout, sizeof(timeout));
         WinHttpSetOption(request, WINHTTP_OPTION_RECEIVE_TIMEOUT, &timeout, sizeof(timeout));
@@ -663,6 +695,265 @@ namespace
         return VerifyResult::NetworkError;
     }
 
+    std::string ExtractJsonField(const std::string& json, const char* key)
+    {
+        const std::string needle = std::string("\"") + key + "\"";
+        const size_t keyPos = json.find(needle);
+        if (keyPos == std::string::npos) return {};
+        const size_t colon = json.find(':', keyPos + needle.size());
+        if (colon == std::string::npos) return {};
+        const size_t quote = json.find('"', colon + 1);
+        if (quote == std::string::npos || quote - colon > 8) return {};
+        return ExtractJsonString(json, quote);
+    }
+
+    bool IsNewerVersion(const std::wstring& remote, const std::wstring& local)
+    {
+        auto parse = [](const std::wstring& text, int parts[4]) {
+            for (int index = 0; index < 4; ++index) parts[index] = 0;
+            size_t cursor = 0;
+            for (int index = 0; index < 4 && cursor < text.size(); ++index)
+            {
+                int value = 0;
+                bool digits = false;
+                while (cursor < text.size() && text[cursor] >= L'0' && text[cursor] <= L'9')
+                {
+                    value = value * 10 + (text[cursor] - L'0');
+                    ++cursor;
+                    digits = true;
+                }
+                if (!digits) return false;
+                parts[index] = value;
+                if (cursor < text.size() && text[cursor] == L'.') ++cursor;
+            }
+            return true;
+        };
+        int remoteParts[4] = {};
+        int localParts[4] = {};
+        if (!parse(remote, remoteParts) || !parse(local, localParts)) return false;
+        for (int index = 0; index < 4; ++index)
+        {
+            if (remoteParts[index] != localParts[index])
+            {
+                return remoteParts[index] > localParts[index];
+            }
+        }
+        return false;
+    }
+
+    std::wstring Sha256Hex(const std::vector<BYTE>& bytes)
+    {
+        BCRYPT_ALG_HANDLE algorithm = nullptr;
+        BCRYPT_HASH_HANDLE hash = nullptr;
+        if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0)))
+        {
+            return {};
+        }
+        if (!BCRYPT_SUCCESS(BCryptCreateHash(algorithm, &hash, nullptr, 0, nullptr, 0, 0)))
+        {
+            BCryptCloseAlgorithmProvider(algorithm, 0);
+            return {};
+        }
+        BYTE digest[32] = {};
+        const bool ok = BCRYPT_SUCCESS(BCryptHashData(hash,
+            const_cast<PUCHAR>(bytes.data()), static_cast<ULONG>(bytes.size()), 0))
+            && BCRYPT_SUCCESS(BCryptFinishHash(hash, digest, sizeof(digest), 0));
+        BCryptDestroyHash(hash);
+        BCryptCloseAlgorithmProvider(algorithm, 0);
+        if (!ok) return {};
+        static const wchar_t* hex = L"0123456789abcdef";
+        std::wstring result;
+        result.reserve(64);
+        for (BYTE value : digest)
+        {
+            result.push_back(hex[value >> 4]);
+            result.push_back(hex[value & 0x0f]);
+        }
+        return result;
+    }
+
+    std::wstring EscapePowerShellLiteral(const std::wstring& value)
+    {
+        std::wstring escaped;
+        for (wchar_t ch : value)
+        {
+            if (ch == L'\'') escaped += L"''";
+            else escaped.push_back(ch);
+        }
+        return escaped;
+    }
+
+    bool WriteTextFileWithBom(const std::wstring& path, const std::wstring& text)
+    {
+        std::ofstream file(path, std::ios::binary | std::ios::trunc);
+        if (!file) return false;
+        const char bom[] = { '\xEF', '\xBB', '\xBF' };
+        file.write(bom, sizeof(bom));
+        const std::string utf8 = ToUtf8(text);
+        file.write(utf8.data(), static_cast<std::streamsize>(utf8.size()));
+        return file.good();
+    }
+
+    void SetUpdateStatus(UpdateState state, const std::wstring& version = {},
+        const std::wstring& detail = {})
+    {
+        g_updateState.store(static_cast<int>(state));
+        g_updateDotVisible = (state == UpdateState::Available
+            || state == UpdateState::Downloading || state == UpdateState::Applying);
+        std::lock_guard<std::mutex> lock(g_updateTextMutex);
+        g_updateVersion = version;
+        switch (state)
+        {
+        case UpdateState::Checking:
+            g_updateStatus = L"正在检查更新...";
+            break;
+        case UpdateState::Available:
+            g_updateStatus = L"发现新版本 " + version + L"，准备更新";
+            break;
+        case UpdateState::Downloading:
+            g_updateStatus = L"正在下载新版本 " + version;
+            break;
+        case UpdateState::Applying:
+            g_updateStatus = L"正在安装更新并重启...";
+            break;
+        case UpdateState::UpToDate:
+            g_updateStatus = L"已是最新版本";
+            break;
+        case UpdateState::Failed:
+            g_updateStatus = detail.empty() ? L"更新失败，可点击重试" : detail;
+            break;
+        default:
+            g_updateStatus = L"自动更新已开启";
+            break;
+        }
+    }
+
+    std::wstring GetUpdateStatusText()
+    {
+        std::lock_guard<std::mutex> lock(g_updateTextMutex);
+        return g_updateStatus;
+    }
+
+    bool LaunchHiddenUpdater(const std::wstring& scriptPath)
+    {
+        std::wstring command = L"powershell.exe -NoProfile -ExecutionPolicy Bypass "
+            L"-WindowStyle Hidden -File \"" + scriptPath + L"\"";
+        STARTUPINFOW startup = {};
+        startup.cb = sizeof(startup);
+        startup.dwFlags = STARTF_USESHOWWINDOW;
+        startup.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION process = {};
+        const BOOL created = CreateProcessW(nullptr, &command[0], nullptr, nullptr, FALSE,
+            CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process);
+        if (!created) return false;
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+        return true;
+    }
+
+    unsigned __stdcall AutoUpdateThreadProc(void*)
+    {
+        SetUpdateStatus(UpdateState::Checking);
+        HttpResult updateResponse;
+        const bool checked = HttpRequest(g_httpSession, g_serverConfig, L"GET",
+            L"/api/update", "", updateResponse, kUpdateHttpTimeoutMs);
+        if (!checked || updateResponse.status != 200)
+        {
+            SetUpdateStatus(UpdateState::Failed, L"无法连接更新服务，可点击重试");
+            return 0;
+        }
+        const std::string updateJson(reinterpret_cast<const char*>(updateResponse.body.data()),
+            updateResponse.body.size());
+        if (updateJson.find("\"ok\":true") == std::string::npos
+            && updateJson.find("\"ok\": true") == std::string::npos)
+        {
+            SetUpdateStatus(UpdateState::UpToDate);
+            return 0;
+        }
+        const std::wstring remoteVersion = FromUtf8(ExtractJsonField(updateJson, "version"));
+        const std::wstring remoteUrl = FromUtf8(ExtractJsonField(updateJson, "url"));
+        const std::wstring remoteSha = ToLowerAscii(FromUtf8(ExtractJsonField(updateJson, "sha256")));
+        if (!IsNewerVersion(remoteVersion, kAppVersion))
+        {
+            SetUpdateStatus(UpdateState::UpToDate);
+            return 0;
+        }
+        if (remoteUrl.empty() || remoteSha.size() != 64)
+        {
+            SetUpdateStatus(UpdateState::Failed, L"更新信息不完整，可点击重试");
+            return 0;
+        }
+        SetUpdateStatus(UpdateState::Available, remoteVersion);
+        HttpResult packageResponse;
+        const bool downloaded = HttpRequest(g_httpSession, g_serverConfig, L"GET",
+            remoteUrl, "", packageResponse, kUpdateHttpTimeoutMs);
+        if (!downloaded || packageResponse.status != 200 || packageResponse.body.empty())
+        {
+            SetUpdateStatus(UpdateState::Failed, L"更新包下载失败，可点击重试");
+            return 0;
+        }
+        SetUpdateStatus(UpdateState::Downloading, remoteVersion);
+        if (ToLowerAscii(Sha256Hex(packageResponse.body)) != remoteSha)
+        {
+            SetUpdateStatus(UpdateState::Failed, L"更新包校验失败，可点击重试");
+            return 0;
+        }
+        const std::wstring updateDir = GetCacheDirectory() + L"update\\";
+        CreateDirectoryW(updateDir.c_str(), nullptr);
+        const std::wstring zipPath = updateDir + L"kjmgzs-update.zip";
+        const std::wstring scriptPath = updateDir + L"apply-update.ps1";
+        if (!WriteFileBytes(zipPath, packageResponse.body))
+        {
+            SetUpdateStatus(UpdateState::Failed, L"更新包写入失败，可点击重试");
+            return 0;
+        }
+        wchar_t exePath[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+        const std::wstring script =
+            L"$ErrorActionPreference = 'Stop'\r\n"
+            L"$target = '" + EscapePowerShellLiteral(std::wstring(exePath)) + L"'\r\n"
+            L"$zip = '" + EscapePowerShellLiteral(zipPath) + L"'\r\n"
+            L"$waitPid = " + std::to_wstring(GetCurrentProcessId()) + L"\r\n"
+            L"for ($i = 0; $i -lt 120; $i++) {\r\n"
+            L"    if (-not (Get-Process -Id $waitPid -ErrorAction SilentlyContinue)) { break }\r\n"
+            L"    Start-Sleep -Milliseconds 500\r\n"
+            L"}\r\n"
+            L"$dir = Split-Path -Parent $target\r\n"
+            L"Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force\r\n"
+            L"Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue\r\n"
+            L"Start-Process -FilePath $target\r\n";
+        if (!WriteTextFileWithBom(scriptPath, script) || !LaunchHiddenUpdater(scriptPath))
+        {
+            SetUpdateStatus(UpdateState::Failed, L"无法启动更新程序，可点击重试");
+            return 0;
+        }
+        SetUpdateStatus(UpdateState::Applying, remoteVersion);
+        if (g_mainWindow != nullptr)
+        {
+            PostMessageW(g_mainWindow, WM_CLOSE, 0, 0);
+        }
+        else
+        {
+            PostQuitMessage(0);
+        }
+        return 0;
+    }
+
+    void StartAutoUpdateCheck(bool manual)
+    {
+        if (g_closeAnimationActive || g_updateBusy.exchange(true)) return;
+        g_updateLastCheck = GetTickCount64();
+        if (manual) SetUpdateStatus(UpdateState::Checking);
+        const uintptr_t thread = _beginthreadex(nullptr, 0, AutoUpdateThreadProc, nullptr, 0, nullptr);
+        if (thread == 0)
+        {
+            g_updateBusy.store(false);
+            SetUpdateStatus(UpdateState::Failed);
+            return;
+        }
+        CloseHandle(reinterpret_cast<HANDLE>(thread));
+    }
+
     void AddRoundedRectPath(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& rect, float radius)
     {
         const float diameter = radius * 2.0f;
@@ -813,6 +1104,12 @@ namespace
                 aboutFormat.SetAlignment(Gdiplus::StringAlignmentCenter);
                 aboutFormat.SetLineAlignment(Gdiplus::StringAlignmentCenter);
                 graphics.DrawString(L"?", 1, &aboutFont, buttonBounds, &aboutFormat, &aboutBrush);
+                if (g_updateDotVisible)
+                {
+                    Gdiplus::SolidBrush dotBrush(Gdiplus::Color(255, 32, 224, 210));
+                    graphics.FillEllipse(&dotBrush, buttonBounds.X + buttonBounds.Width - 9.0f,
+                        buttonBounds.Y + 2.0f, 7.0f, 7.0f);
+                }
             }
         }
     }
@@ -937,6 +1234,12 @@ namespace
         return RECT{ panel.right - 44, panel.top + 14, panel.right - 14, panel.top + 44 };
     }
 
+    RECT GetAboutUpdateRect(const RECT& clientRect)
+    {
+        const RECT panel = GetAboutPanelRect(clientRect);
+        return RECT{ panel.left + 28, panel.bottom - 60, panel.left + 148, panel.bottom - 26 };
+    }
+
     void DrawAboutPanel(Gdiplus::Graphics& graphics, const RECT& clientRect)
     {
         const RECT panelRect = GetAboutPanelRect(clientRect);
@@ -993,7 +1296,7 @@ namespace
         Gdiplus::SolidBrush bodyBrush(Gdiplus::Color(220, 168, 178, 194));
         const wchar_t* lines[] =
         {
-            L"版本 1.1  ·  WebView2 内嵌工作台",
+            L"版本 1.2.0  ·  WebView2 内嵌工作台",
             L"所有网页窗口均为当前主窗口的子窗口，拖拽与缩放不会越界。",
             L"Dock 与关于面板全部自绘，不使用系统菜单栏。",
             L"网页清单与内容由后端下发，可在 exe 同目录 windows.json 覆盖。"
@@ -1006,6 +1309,40 @@ namespace
                 &leftFormat, &bodyBrush);
             y += 32.0f;
         }
+
+        const RECT updateRect = GetAboutUpdateRect(clientRect);
+        const Gdiplus::RectF updateBox(static_cast<float>(updateRect.left),
+            static_cast<float>(updateRect.top),
+            static_cast<float>(updateRect.right - updateRect.left),
+            static_cast<float>(updateRect.bottom - updateRect.top));
+        Gdiplus::GraphicsPath updatePath;
+        AddRoundedRectPath(updatePath, updateBox, 8.0f);
+        const bool busy = g_updateBusy.load();
+        Gdiplus::SolidBrush updateFill(g_hoverAboutUpdate
+            ? Gdiplus::Color(225, 26, 160, 190)
+            : Gdiplus::Color(90, 22, 120, 148));
+        graphics.FillPath(&updateFill, &updatePath);
+        Gdiplus::Pen updatePen(Gdiplus::Color(140, 130, 220, 240), 1.0f);
+        graphics.DrawPath(&updatePen, &updatePath);
+
+        Gdiplus::Font buttonFont = MakeFont(12.5f, Gdiplus::FontStyleRegular,
+            L"Microsoft YaHei UI", L"Segoe UI");
+        Gdiplus::SolidBrush buttonBrush(Gdiplus::Color(255, 235, 244, 250));
+        Gdiplus::StringFormat centerFormat;
+        centerFormat.SetAlignment(Gdiplus::StringAlignmentCenter);
+        centerFormat.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        graphics.DrawString(busy ? L"检查中..." : L"检查更新", -1, &buttonFont,
+            updateBox, &centerFormat, &buttonBrush);
+
+        const std::wstring statusText = GetUpdateStatusText();
+        Gdiplus::Font statusFont = MakeFont(12.0f, Gdiplus::FontStyleRegular,
+            L"Microsoft YaHei UI", L"Segoe UI");
+        Gdiplus::SolidBrush statusBrush(g_updateDotVisible
+            ? Gdiplus::Color(235, 90, 232, 224) : Gdiplus::Color(200, 168, 178, 194));
+        graphics.DrawString(statusText.c_str(), -1, &statusFont,
+            Gdiplus::RectF(updateBox.X + updateBox.Width + 14.0f, updateBox.Y,
+                panel.Width - (updateBox.Width + 70.0f), updateBox.Height),
+            &leftFormat, &statusBrush);
     }
 
     void DrawGlowEllipse(Gdiplus::Graphics& graphics, float x, float y, float w, float h,
@@ -1884,6 +2221,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
         else if (arg == L"--close-effect=random") g_closeEffectMode = 0;
     }
     const ServerConfig serverConfig = LoadServerConfig(argc, argv != nullptr ? argv : nullptr);
+    g_serverConfig = serverConfig;
     if (argv != nullptr) LocalFree(argv);
 
     g_httpSession = WinHttpOpen(L"KJMGZS/2.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
@@ -2065,8 +2403,11 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow)
    ShowWindow(g_animationWindow, SW_SHOW);
    UpdateWindow(g_animationWindow);
 
-   kjmgzs::DesktopHost::Instance().Initialize(hInstance, g_mainWindow);
+    kjmgzs::DesktopHost::Instance().Initialize(hInstance, g_mainWindow);
    SetTimer(g_mainWindow, kBackdropTimerId, 120, nullptr);
+   // 启动 5 秒后首次检查，之后每 30 分钟检查一次
+   g_updateLastCheck = GetTickCount64() - (kUpdateCheckIntervalMs - kUpdateStartDelayMs);
+   SetTimer(g_mainWindow, kUpdateTimerId, 60000, nullptr);
 
    return TRUE;
 }
@@ -2140,16 +2481,26 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                 g_hoverAboutClose = hoverAboutClose;
                 InvalidateRect(hWnd, nullptr, FALSE);
             }
+            const RECT aboutUpdate = GetAboutUpdateRect(clientRect);
+            const bool hoverAboutUpdate = g_aboutVisible &&
+                PtInRect(&aboutUpdate, point) != FALSE;
+            if (hoverAboutUpdate != g_hoverAboutUpdate)
+            {
+                g_hoverAboutUpdate = hoverAboutUpdate;
+                InvalidateRect(hWnd, nullptr, FALSE);
+            }
         }
         break;
     case WM_MOUSELEAVE:
         if (hWnd == g_mainWindow)
         {
-            if (g_hoverCaptionButton != -1 || g_hoverDock != -1 || g_hoverAboutClose)
+            if (g_hoverCaptionButton != -1 || g_hoverDock != -1 || g_hoverAboutClose
+                || g_hoverAboutUpdate)
             {
                 g_hoverCaptionButton = -1;
                 g_hoverDock = -1;
                 g_hoverAboutClose = false;
+                g_hoverAboutUpdate = false;
                 g_dockAnimating = true;
                 SetTimer(hWnd, kDockTimerId, 16, nullptr);
                 InvalidateRect(hWnd, nullptr, FALSE);
@@ -2175,6 +2526,12 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                 }
                 if (PtInRect(&aboutPanel, point))
                 {
+                    const RECT aboutUpdate = GetAboutUpdateRect(clientRect);
+                    if (PtInRect(&aboutUpdate, point))
+                    {
+                        StartAutoUpdateCheck(true);
+                        InvalidateRect(hWnd, nullptr, FALSE);
+                    }
                     return 0;
                 }
             }
@@ -2285,6 +2642,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             kjmgzs::DesktopHost::Instance().OnParentResized();
             g_aboutVisible = false;
             g_hoverAboutClose = false;
+            g_hoverAboutUpdate = false;
             InvalidateRect(hWnd, nullptr, FALSE);
         }
         break;
@@ -2401,6 +2759,15 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             InvalidateRect(hWnd, nullptr, FALSE);
             return 0;
         }
+        if (hWnd == g_mainWindow && wParam == kUpdateTimerId)
+        {
+            const ULONGLONG elapsed = GetTickCount64() - g_updateLastCheck;
+            if (elapsed >= kUpdateCheckIntervalMs && !g_updateBusy.load())
+            {
+                StartAutoUpdateCheck(false);
+            }
+            return 0;
+        }
         if (wParam == kAnimationTimerId && hWnd == g_animationWindow)
         {
             if (g_closeAnimationActive)
@@ -2508,6 +2875,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         KillTimer(hWnd, kAnimationTimerId);
         KillTimer(hWnd, kDockTimerId);
         KillTimer(hWnd, kBackdropTimerId);
+        KillTimer(hWnd, kUpdateTimerId);
         if (hWnd == g_animationWindow)
         {
             g_animationWindow = nullptr;

@@ -1,5 +1,8 @@
 {
   "appName": "科技喵工作室",
+  "version": "1.2.0",
+  "releaseNotes": "新增静默自动更新；内嵌网页工作台与图标优化",
+  "updateAsset": "科技喵工作室-便携版-x64.zip",
   "password": "CHANGE_ME",
   "maxVerifyAttemptsPerMinute": 12,
   "tokenTtlSeconds": 600,
