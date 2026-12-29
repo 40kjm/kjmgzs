@@ -1,6 +1,8 @@
 ﻿#pragma once
 
 #include <windows.h>
+#include <objbase.h>
+#include <gdiplus.h>
 #include <memory>
 #include <string>
 #include <vector>
@@ -13,7 +15,8 @@ namespace kjmgzs
         std::wstring title;
         std::wstring url;        // 为空时使用内置占位页
         std::wstring accent;     // #RRGGBB
-        std::wstring glyph;      // Dock 图标文字
+        std::wstring icon;       // 网站图标名（内嵌 RCDATA / 同目录 site_icons）
+        std::wstring glyph;      // 无图标时的回退文字
         std::wstring subtitle;   // 占位页说明
     };
 
@@ -38,6 +41,8 @@ namespace kjmgzs
         void Shutdown();
 
         const DesktopConfig& Config() const;
+        // 返回对应站点图标的缓存 Image（可能为 nullptr，调用方需回退到文字字形）。
+        Gdiplus::Image* GetSiteIcon(int index);
         // 远程清单仅在本地 windows.json 缺失时生效；允许在 Initialize 之前调用。
         void SetRemoteConfig(const DesktopConfig& config);
         bool IsOpen(int index) const;

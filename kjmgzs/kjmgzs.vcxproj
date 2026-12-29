@@ -187,6 +187,10 @@
   <ItemGroup>
     <Image Include="kjmgzs.ico" />
     <Image Include="small.ico" />
+    <Image Include="site_icons\codemao_old.png" />
+    <Image Include="site_icons\pickcat.png" />
+    <Image Include="site_icons\kitten4.png" />
+    <Image Include="site_icons\ccw.png" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

@@ -15,6 +15,10 @@
 #define IDI_SMALL				108
 #define IDC_KJMGZS			109
 #define IDC_MYICON				2
+#define IDR_SITE_CODEMAO_OLD	110
+#define IDR_SITE_PICKCAT		111
+#define IDR_SITE_KITTEN4		112
+#define IDR_SITE_CCW			113
 #ifndef IDC_STATIC
 #define IDC_STATIC				-1
 #endif

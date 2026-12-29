@@ -1184,17 +1184,31 @@ namespace
             Gdiplus::Color dark = Gdiplus::Color(255, 16, 22, 32);
             Gdiplus::GraphicsPath iconPath;
             AddRoundedRectPath(iconPath, iconRect, size * 0.28f);
-            Gdiplus::LinearGradientBrush iconBrush(iconRect, accent, dark, 45.0f);
-            graphics.FillPath(&iconBrush, &iconPath);
+            Gdiplus::Image* siteIcon = (i < pageCount)
+                ? kjmgzs::DesktopHost::Instance().GetSiteIcon(i) : nullptr;
+            if (siteIcon != nullptr)
+            {
+                // 用网站自己的封面图标，底色保留轻微强调色呼应。
+                Gdiplus::SolidBrush tileFill(Gdiplus::Color(235, 20, 24, 33));
+                graphics.FillPath(&tileFill, &iconPath);
+                const float pad = size * 0.08f;
+                graphics.DrawImage(siteIcon,
+                    iconRect.X + pad, iconRect.Y + pad,
+                    size - pad * 2.0f, size - pad * 2.0f);
+            }
+            else
+            {
+                Gdiplus::LinearGradientBrush iconBrush(iconRect, accent, dark, 45.0f);
+                graphics.FillPath(&iconBrush, &iconPath);
+                Gdiplus::Font glyphFont = MakeFont(22.0f * scale, Gdiplus::FontStyleBold,
+                    L"Microsoft YaHei UI", L"Segoe UI");
+                Gdiplus::SolidBrush glyphBrush(Gdiplus::Color(255, 255, 255, 255));
+                graphics.DrawString(i < pageCount ? items[i].glyph.c_str() : L"i",
+                    i < pageCount ? static_cast<int>(items[i].glyph.size()) : 1,
+                    &glyphFont, iconRect, &centerFormat, &glyphBrush);
+            }
             Gdiplus::Pen iconPen(Gdiplus::Color(60, 255, 255, 255), 1.0f);
             graphics.DrawPath(&iconPen, &iconPath);
-
-            Gdiplus::Font glyphFont = MakeFont(22.0f * scale, Gdiplus::FontStyleBold,
-                L"Microsoft YaHei UI", L"Segoe UI");
-            Gdiplus::SolidBrush glyphBrush(Gdiplus::Color(255, 255, 255, 255));
-            graphics.DrawString(i < pageCount ? items[i].glyph.c_str() : L"i",
-                i < pageCount ? static_cast<int>(items[i].glyph.size()) : 1,
-                &glyphFont, iconRect, &centerFormat, &glyphBrush);
 
             if (i < pageCount && (kjmgzs::DesktopHost::Instance().IsOpen(i) || i == g_hoverDock))
             {
@@ -1901,21 +1915,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
         return 1;
     }
 
-    // 后端可下发窗口清单（本地 windows.json 优先）；失败则沿用内置占位页。
-    {
-        HttpResult response;
-        if (HttpRequest(g_httpSession, serverConfig, L"GET", L"/api/windows", "", response)
-            && response.status == 200)
-        {
-            const std::string json(reinterpret_cast<const char*>(response.body.data()),
-                response.body.size());
-            kjmgzs::DesktopConfig remoteConfig;
-            if (kjmgzs::ParseWindowsConfig(json, remoteConfig))
-            {
-                kjmgzs::DesktopHost::Instance().SetRemoteConfig(remoteConfig);
-            }
-        }
-    }
+    // 窗口清单以程序内嵌的 6 个站点为准，exe 同目录 windows.json 可覆盖；
+    // 不再由线上 /api/windows 覆盖，避免服务端旧清单顶掉内置站点与图标。
 
     if (!ShowPasswordDialog(hInstance, g_httpSession, serverConfig))
     {

@@ -39,8 +39,9 @@ namespace kjmgzs
         constexpr int kTrafficRadius = 6;
         constexpr int kTrafficGap = 20;
         constexpr int kTrafficStartX = 20;
-        constexpr int kFrameBorder = 1;
-        constexpr int kResizeGrip = 7;
+        // 给 WebView2 四周留出 8px 父窗口边框，边缘拖拽热点才不会被网页子窗口吞掉。
+        constexpr int kFrameBorder = 8;
+        constexpr int kResizeGrip = 8;
         constexpr int kWorkspaceMarginX = 22;
         constexpr int kWorkspaceTop = 18;
         constexpr int kDockClearance = 108;   // 主窗口底部 Dock 胶囊高度 + 留白
@@ -354,6 +355,7 @@ namespace kjmgzs
                         else if (key == "title") item.title = Utf8ToWide(val);
                         else if (key == "url") item.url = Utf8ToWide(val);
                         else if (key == "accent") item.accent = Utf8ToWide(val);
+                        else if (key == "icon") item.icon = Utf8ToWide(val);
                         else if (key == "glyph") item.glyph = Utf8ToWide(val);
                         else if (key == "subtitle") item.subtitle = Utf8ToWide(val);
                         SkipWs();
@@ -405,9 +407,12 @@ namespace kjmgzs
             DesktopConfig cfg;
             cfg.items =
             {
-                { L"home", L"工作室首页", L"", L"#12e8e0", L"喵", L"工作台总览与快速入口" },
-                { L"docs", L"内容中心", L"", L"#6aa9ff", L"文", L"项目资料与内容浏览" },
-                { L"lab", L"实验室", L"", L"#ffc46b", L"验", L"效果预览与交互测试" }
+                { L"codemao_old", L"编程猫旧社区", L"https://shequ.codemao.cn/", L"#ff8a3d", L"codemao_old", L"旧", L"编程猫经典社区" },
+                { L"pickcat", L"编程猫新社区", L"https://shequ.pickcat.com/", L"#ff6b8a", L"pickcat", L"新", L"编程猫全新社区" },
+                { L"kitten4", L"编程猫编辑器", L"https://kitten4.codemao.cn/", L"#3ad1ff", L"kitten4", L"猫", L"Kitten4 图形化创作" },
+                { L"ccw", L"共创社区", L"https://www.ccw.site/", L"#12e8e0", L"ccw", L"共", L"共创世界社区" },
+                { L"gandi", L"共创编辑器", L"https://www.ccw.site/gandi", L"#12e8e0", L"ccw", L"编", L"共创 Gandi 编辑器" },
+                { L"gandi3", L"共创新编辑器", L"https://www.ccw.site/gandi3", L"#12e8e0", L"ccw", L"创", L"共创 Gandi3 新编辑器" }
             };
 
             const std::wstring configPath = GetModuleDir() + L"windows.json";
@@ -491,6 +496,74 @@ namespace kjmgzs
             const int g = nibble(hex[3]) * 16 + nibble(hex[4]);
             const int b = nibble(hex[5]) * 16 + nibble(hex[6]);
             return Gdiplus::Color(255, r, g, b);
+        }
+
+        // 优先从 exe 内嵌 RCDATA 读取站点图标，其次尝试 exe 同目录 site_icons\<name>.png。
+        Gdiplus::Image* LoadSiteIcon(const std::wstring& name)
+        {
+            if (name.empty()) return nullptr;
+            static const struct { const wchar_t* name; UINT id; } kBuiltin[] =
+            {
+                { L"codemao_old", IDR_SITE_CODEMAO_OLD },
+                { L"pickcat", IDR_SITE_PICKCAT },
+                { L"kitten4", IDR_SITE_KITTEN4 },
+                { L"ccw", IDR_SITE_CCW },
+            };
+            UINT resId = 0;
+            for (const auto& entry : kBuiltin)
+            {
+                if (name == entry.name) { resId = entry.id; break; }
+            }
+            HMODULE module = GetModuleHandleW(nullptr);
+            if (resId != 0 && module != nullptr)
+            {
+                HRSRC res = FindResourceW(module, MAKEINTRESOURCEW(resId), RT_RCDATA);
+                if (res != nullptr)
+                {
+                    HGLOBAL loaded = LoadResource(module, res);
+                    const DWORD size = SizeofResource(module, res);
+                    const void* data = loaded != nullptr ? LockResource(loaded) : nullptr;
+                    if (data != nullptr && size > 0)
+                    {
+                        HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, size);
+                        if (mem != nullptr)
+                        {
+                            void* dest = GlobalLock(mem);
+                            if (dest != nullptr)
+                            {
+                                std::memcpy(dest, data, size);
+                                GlobalUnlock(mem);
+                                IStream* stream = nullptr;
+                                if (SUCCEEDED(CreateStreamOnHGlobal(mem, TRUE, &stream)) &&
+                                    stream != nullptr)
+                                {
+                                    Gdiplus::Image* image = Gdiplus::Image::FromStream(stream);
+                                    stream->Release();
+                                    if (image != nullptr && image->GetLastStatus() == Gdiplus::Ok)
+                                    {
+                                        return image;
+                                    }
+                                    delete image;
+                                    return nullptr;
+                                }
+                                GlobalFree(mem);
+                            }
+                            else
+                            {
+                                GlobalFree(mem);
+                            }
+                        }
+                    }
+                }
+            }
+            const std::wstring path = GetModuleDir() + L"site_icons\\" + name + L".png";
+            Gdiplus::Image* image = Gdiplus::Image::FromFile(path.c_str());
+            if (image != nullptr && image->GetLastStatus() == Gdiplus::Ok)
+            {
+                return image;
+            }
+            delete image;
+            return nullptr;
         }
 
         double EaseOutCubic(double t)
@@ -618,6 +691,10 @@ namespace kjmgzs
             g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
             g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
 
+            Gdiplus::SolidBrush bodyBack(Gdiplus::Color(255, 10, 12, 17));
+            g.FillRectangle(&bodyBack, 0.0f, 0.0f,
+                static_cast<Gdiplus::REAL>(width), static_cast<Gdiplus::REAL>(height));
+
             Gdiplus::SolidBrush back(Gdiplus::Color(255, win.active ? 17 : 13,
                 win.active ? 21 : 16, win.active ? 30 : 22));
             // 只圆标题栏上沿，内容区保持矩形，避免 WebView2 圆角裁剪异常。
@@ -709,8 +786,16 @@ namespace kjmgzs
             format.SetAlignment(Gdiplus::StringAlignmentCenter);
             format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
             format.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+            float titleLeft = 80.0f;
+            Gdiplus::Image* siteIcon = DesktopHost::Instance().GetSiteIcon(win.index);
+            if (siteIcon != nullptr)
+            {
+                g.DrawImage(siteIcon, 78.0f, (kCaptionHeight - 18.0f) / 2.0f, 18.0f, 18.0f);
+                titleLeft = 104.0f;
+            }
             g.DrawString(title.c_str(), static_cast<int>(title.size()), &font,
-                Gdiplus::RectF(80.0f, 0.0f, static_cast<Gdiplus::REAL>(width - 160),
+                Gdiplus::RectF(titleLeft, 0.0f,
+                    static_cast<Gdiplus::REAL>(width) - titleLeft - 80.0f,
                     static_cast<Gdiplus::REAL>(kCaptionHeight)), &format, &textBrush);
 
             if (win.loadError && win.controller == nullptr)
@@ -742,6 +827,38 @@ namespace kjmgzs
             case WM_NCHITTEST:
                 // 拖拽与缩放全部由客户区自绘命中逻辑处理，避免系统非客户区把窗口拖出主窗口。
                 return HTCLIENT;
+            case WM_SETCURSOR:
+            {
+                if (LOWORD(lParam) == HTCLIENT)
+                {
+                    POINT pt{};
+                    if (GetCursorPos(&pt) && ScreenToClient(hwnd, &pt))
+                    {
+                        RECT client{};
+                        GetClientRect(hwnd, &client);
+                        const auto mode = HitDragZone(pt, client.right, client.bottom);
+                        LPCWSTR cursorId = nullptr;
+                        switch (mode)
+                        {
+                        case WebWindow::DragMode::Left:
+                        case WebWindow::DragMode::Right: cursorId = IDC_SIZEWE; break;
+                        case WebWindow::DragMode::Top:
+                        case WebWindow::DragMode::Bottom: cursorId = IDC_SIZENS; break;
+                        case WebWindow::DragMode::TopLeft:
+                        case WebWindow::DragMode::BottomRight: cursorId = IDC_SIZENWSE; break;
+                        case WebWindow::DragMode::TopRight:
+                        case WebWindow::DragMode::BottomLeft: cursorId = IDC_SIZENESW; break;
+                        default: break;
+                        }
+                        if (cursorId != nullptr)
+                        {
+                            SetCursor(LoadCursor(nullptr, cursorId));
+                            return TRUE;
+                        }
+                    }
+                }
+                break;
+            }
             case WM_MOUSEMOVE:
             {
                 TRACKMOUSEEVENT tracking{ sizeof(tracking), TME_LEAVE, hwnd, 0 };
@@ -1015,6 +1132,7 @@ namespace kjmgzs
         std::vector<std::unique_ptr<WebWindow>> windows;
         ComPtr<ICoreWebView2Environment> environment;
         ComPtr<ICoreWebView2Environment> envRef;
+        std::vector<Gdiplus::Image*> iconCache;
         std::vector<int> pending;
         bool initialized = false;
         bool hasLocalConfig = false;
@@ -1242,6 +1360,12 @@ namespace kjmgzs
             }
         }
 
+        void ClearIconCache()
+        {
+            for (Gdiplus::Image* image : iconCache) delete image;
+            iconCache.clear();
+        }
+
         void ApplyRemoteConfig(const DesktopConfig& remote)
         {
             if (hasLocalConfig || remote.items.empty()) return;
@@ -1251,6 +1375,7 @@ namespace kjmgzs
                 if (win->hwnd != nullptr) DestroyWindow(win->hwnd);
             }
             windows.clear();
+            ClearIconCache();
             config = remote;
             pending.clear();
             windows.resize(config.items.size());
@@ -1263,6 +1388,7 @@ namespace kjmgzs
 
         void ApplyConfig(const DesktopConfig& cfg)
         {
+            ClearIconCache();
             config = cfg;
             cascade = 0;
             windows.resize(config.items.size());
@@ -1340,6 +1466,7 @@ namespace kjmgzs
             }
         }
         impl->windows.clear();
+        impl->ClearIconCache();
         impl->pending.clear();
         impl->environment.Reset();
         impl->envRef.Reset();
@@ -1375,6 +1502,24 @@ namespace kjmgzs
     {
         static const DesktopConfig fallback;
         return impl_ != nullptr ? impl_->config : fallback;
+    }
+
+    Gdiplus::Image* DesktopHost::GetSiteIcon(int index)
+    {
+        if (impl_ == nullptr || index < 0 ||
+            index >= static_cast<int>(impl_->config.items.size()))
+        {
+            return nullptr;
+        }
+        if (impl_->iconCache.size() < impl_->config.items.size())
+        {
+            impl_->iconCache.resize(impl_->config.items.size(), nullptr);
+        }
+        if (impl_->iconCache[index] == nullptr)
+        {
+            impl_->iconCache[index] = LoadSiteIcon(impl_->config.items[index].icon);
+        }
+        return impl_->iconCache[index];
     }
 
     bool DesktopHost::IsOpen(int index) const

@@ -2,8 +2,11 @@
   "windowWidth": 940,
   "windowHeight": 600,
   "items": [
-    { "id": "home", "title": "工作室首页", "url": "", "accent": "#12e8e0", "glyph": "喵", "subtitle": "工作台总览与快速入口" },
-    { "id": "docs", "title": "内容中心", "url": "", "accent": "#6aa9ff", "glyph": "文", "subtitle": "项目资料与内容浏览" },
-    { "id": "lab", "title": "实验室", "url": "", "accent": "#ffc46b", "glyph": "验", "subtitle": "效果预览与交互测试" }
+    { "id": "codemao_old", "title": "编程猫旧社区", "url": "https://shequ.codemao.cn/", "accent": "#ff8a3d", "icon": "codemao_old", "glyph": "旧", "subtitle": "编程猫经典社区" },
+    { "id": "pickcat", "title": "编程猫新社区", "url": "https://shequ.pickcat.com/", "accent": "#ff6b8a", "icon": "pickcat", "glyph": "新", "subtitle": "编程猫全新社区" },
+    { "id": "kitten4", "title": "编程猫编辑器", "url": "https://kitten4.codemao.cn/", "accent": "#3ad1ff", "icon": "kitten4", "glyph": "猫", "subtitle": "Kitten4 图形化创作" },
+    { "id": "ccw", "title": "共创社区", "url": "https://www.ccw.site/", "accent": "#12e8e0", "icon": "ccw", "glyph": "共", "subtitle": "共创世界社区" },
+    { "id": "gandi", "title": "共创编辑器", "url": "https://www.ccw.site/gandi", "accent": "#12e8e0", "icon": "ccw", "glyph": "编", "subtitle": "共创 Gandi 编辑器" },
+    { "id": "gandi3", "title": "共创新编辑器", "url": "https://www.ccw.site/gandi3", "accent": "#12e8e0", "icon": "ccw", "glyph": "创", "subtitle": "共创 Gandi3 新编辑器" }
   ]
 }
