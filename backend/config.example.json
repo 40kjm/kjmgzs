@@ -13,6 +13,16 @@
       "name": "kjm.jpg",
       "type": "image/jpeg",
       "description": "开场动画与主界面图片"
+    },
+    {
+      "name": "kjmgzs-Setup-x64.exe",
+      "type": "application/octet-stream",
+      "description": "科技喵工作室 x64 安装包"
+    },
+    {
+      "name": "kjmgzs-portable-x64.zip",
+      "type": "application/zip",
+      "description": "科技喵工作室 x64 便携版"
     }
   ]
 }
