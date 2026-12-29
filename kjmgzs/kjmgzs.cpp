@@ -565,7 +565,20 @@ namespace
             && LoadImageFromBytes(response.body, image, stream))
         {
             WriteFileBytes(cachePath, response.body);
-            WriteTextFile(shaPath, expectedSha.empty() ? response.etag : expectedSha);
+            std::wstring shaToCache = expectedSha;
+            if (shaToCache.empty())
+            {
+                shaToCache = response.etag;
+                while (!shaToCache.empty() && (shaToCache.front() == L'"' || shaToCache.front() == L'\''))
+                {
+                    shaToCache.erase(shaToCache.begin());
+                }
+                while (!shaToCache.empty() && (shaToCache.back() == L'"' || shaToCache.back() == L'\''))
+                {
+                    shaToCache.pop_back();
+                }
+            }
+            WriteTextFile(shaPath, shaToCache);
             return true;
         }
 
@@ -1504,6 +1517,18 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
 
     std::wstring failureDetail;
+    if (serverConfig.host.empty())
+    {
+        failureDetail = L"未配置后端地址。请在 exe 同目录放置 server.txt，或使用 --server= 参数指定服务地址。";
+        MessageBoxW(nullptr, failureDetail.c_str(), L"缺少服务配置", MB_ICONERROR | MB_OK);
+        if (g_httpSession != nullptr)
+        {
+            WinHttpCloseHandle(g_httpSession);
+            g_httpSession = nullptr;
+        }
+        Gdiplus::GdiplusShutdown(gdiplusToken);
+        return 1;
+    }
     if (!LoadContentImages(g_httpSession, serverConfig, failureDetail))
     {
         MessageBoxW(nullptr, failureDetail.c_str(), L"无法加载内容", MB_ICONERROR | MB_OK);

@@ -149,7 +149,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         route = urllib.parse.urlparse(self.path).path
         if route == "/api/verify":
-            client_ip = self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+            # 取代理链最后一跳（由反向代理追加），避免客户端伪造首段绕过限频
+            forwarded = [part.strip() for part in self.headers.get("X-Forwarded-For", "").split(",")]
+            client_ip = forwarded[-1] if forwarded else ""
             if not client_ip or not re.fullmatch(r"[0-9a-fA-F:.]+", client_ip):
                 client_ip = self.address_string()
             if rate_limited(client_ip):
