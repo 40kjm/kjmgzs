@@ -1,4 +1,4 @@
-#define WIN32_LEAN_AND_MEAN
+﻿#define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <filesystem>
 #include <string>
@@ -47,7 +47,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 	const DWORD moduleLength = GetModuleFileNameW(nullptr, modulePath, MAX_PATH);
 	if (moduleLength == 0 || moduleLength >= MAX_PATH)
 	{
-		MessageBoxW(nullptr, L"无法读取安装程序路径。", L"kjmgzs 安装程序", MB_ICONERROR);
+		MessageBoxW(nullptr, L"无法读取安装程序路径。", L"科技喵工作室 安装程序", MB_ICONERROR);
 		return 1;
 	}
 
@@ -56,7 +56,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 	if (module == INVALID_HANDLE_VALUE || !GetFileSizeEx(module, &moduleSize) || moduleSize.QuadPart < kFooterSize)
 	{
 		if (module != INVALID_HANDLE_VALUE) CloseHandle(module);
-		MessageBoxW(nullptr, L"安装包数据无效。", L"kjmgzs 安装程序", MB_ICONERROR);
+		MessageBoxW(nullptr, L"安装包数据无效。", L"科技喵工作室 安装程序", MB_ICONERROR);
 		return 1;
 	}
 
@@ -75,7 +75,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 	if (!footerValid)
 	{
 		CloseHandle(module);
-		MessageBoxW(nullptr, L"安装包数据验证失败。", L"kjmgzs 安装程序", MB_ICONERROR);
+		MessageBoxW(nullptr, L"安装包数据验证失败。", L"科技喵工作室 安装程序", MB_ICONERROR);
 		return 1;
 	}
 
@@ -84,14 +84,14 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 	if (GetTempPathW(MAX_PATH, tempRoot) == 0 || GetTempFileNameW(tempRoot, L"kjm", 0, tempPath) == 0)
 	{
 		CloseHandle(module);
-		MessageBoxW(nullptr, L"无法创建临时安装目录。", L"kjmgzs 安装程序", MB_ICONERROR);
+		MessageBoxW(nullptr, L"无法创建临时安装目录。", L"科技喵工作室 安装程序", MB_ICONERROR);
 		return 1;
 	}
 	DeleteFileW(tempPath);
 	if (!CreateDirectoryW(tempPath, nullptr))
 	{
 		CloseHandle(module);
-		MessageBoxW(nullptr, L"无法创建临时安装目录。", L"kjmgzs 安装程序", MB_ICONERROR);
+		MessageBoxW(nullptr, L"无法创建临时安装目录。", L"科技喵工作室 安装程序", MB_ICONERROR);
 		return 1;
 	}
 
@@ -119,7 +119,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 	if (!copied)
 	{
 		std::filesystem::remove_all(tempDirectory);
-		MessageBoxW(nullptr, L"无法解压安装数据。", L"kjmgzs 安装程序", MB_ICONERROR);
+		MessageBoxW(nullptr, L"无法解压安装数据。", L"科技喵工作室 安装程序", MB_ICONERROR);
 		return 1;
 	}
 
@@ -141,7 +141,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 	if (!started)
 	{
 		std::filesystem::remove_all(tempDirectory);
-		MessageBoxW(nullptr, L"无法启动安装程序组件。", L"kjmgzs 安装程序", MB_ICONERROR);
+		MessageBoxW(nullptr, L"无法启动安装程序组件。", L"科技喵工作室 安装程序", MB_ICONERROR);
 		return 1;
 	}
 
@@ -153,7 +153,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 	std::filesystem::remove_all(tempDirectory);
 	if (exitCode != 0)
 	{
-		MessageBoxW(nullptr, L"安装失败。请确认 Windows PowerShell 可用后重试。", L"kjmgzs 安装程序", MB_ICONERROR);
+		MessageBoxW(nullptr, L"安装失败。请确认 Windows PowerShell 可用后重试。", L"科技喵工作室 安装程序", MB_ICONERROR);
 		return static_cast<int>(exitCode);
 	}
 	return 0;

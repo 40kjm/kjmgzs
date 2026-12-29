@@ -1,11 +1,11 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $project = Join-Path $root 'kjmgzs\kjmgzs.vcxproj'
 $payloadDir = Join-Path $root 'installer-assets\bootstrap\payload'
 $bootstrapDir = Join-Path $root 'installer-assets\bootstrap'
 $outputDir = Join-Path $root 'installer-output'
-$installerPath = Join-Path $outputDir 'kjmgzs-Setup-x64.exe'
-$portablePath = Join-Path $outputDir 'kjmgzs-portable-x64.zip'
+$installerPath = Join-Path $outputDir '科技喵工作室-Setup-x64.exe'
+$portablePath = Join-Path $outputDir '科技喵工作室-便携版-x64.zip'
 $archivePath = Join-Path $bootstrapDir 'payload.zip'
 $vsRoot = $env:KJMGZS_VSROOT
 if (-not $vsRoot) {

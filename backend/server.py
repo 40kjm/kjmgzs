@@ -197,8 +197,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", CONTENT[name].get("type", "application/octet-stream"))
         self.send_header("Content-Length", str(size))
         if name.lower().endswith((".exe", ".zip")):
-            safe_name = re.sub(r"[^\w.\-]", "_", name)
-            self.send_header("Content-Disposition", f'attachment; filename="{safe_name}"')
+            ascii_name = re.sub(r"[^A-Za-z0-9._-]", "_", name)
+            quoted = urllib.parse.quote(name)
+            self.send_header("Content-Disposition",
+                             f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quoted}")
         self.send_header("ETag", etag)
         self.send_header("Cache-Control", "public, max-age=3600")
         self.send_header("X-Content-Type-Options", "nosniff")
