@@ -54,6 +54,10 @@ New-Item -ItemType Directory -Path $payloadDir -Force | Out-Null
 New-Item -ItemType Directory -Path $outputDir -Force | Out-Null
 Copy-Item -LiteralPath $appExe -Destination $payloadDir -Force
 Copy-Item -LiteralPath (Join-Path $bootstrapDir 'install.ps1'), (Join-Path $bootstrapDir 'uninstall.ps1') -Destination $payloadDir -Force
+$localServerConfig = Join-Path $root 'server.txt'
+if (Test-Path $localServerConfig) {
+	Copy-Item -LiteralPath $localServerConfig -Destination $payloadDir -Force
+}
 Copy-Item -LiteralPath $appIcon -Destination (Join-Path $bootstrapDir 'setup.ico') -Force
 
 Push-Location $bootstrapDir

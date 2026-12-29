@@ -37,6 +37,10 @@ if ($existingInstall) {
 New-Item -ItemType Directory -Path $installDir -Force | Out-Null
 Get-ChildItem -LiteralPath $sourceDir -File | Where-Object { $_.Extension -eq '.exe' } | Copy-Item -Destination $installDir -Force
 Copy-Item -LiteralPath (Join-Path $sourceDir 'uninstall.ps1') -Destination $installDir -Force
+$serverConfig = Join-Path $sourceDir 'server.txt'
+if (Test-Path $serverConfig) {
+	Copy-Item -LiteralPath $serverConfig -Destination $installDir -Force
+}
 
 New-Item -ItemType Directory -Path $startMenuDir -Force | Out-Null
 $wshShell = New-Object -ComObject WScript.Shell
