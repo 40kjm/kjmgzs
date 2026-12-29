@@ -50,7 +50,6 @@ namespace kjmgzs
         constexpr UINT_PTR kAnimTimerId = 41;
         constexpr int kAnimFrameMs = 16;
         constexpr ULONGLONG kOpenDuration = 260;
-        constexpr ULONGLONG kCloseDuration = 200;
         constexpr ULONGLONG kRestoreDuration = 240;
 
         const wchar_t* kWindowClassName = L"KJMGZS_WEB_CHILD_V2";
@@ -162,7 +161,6 @@ namespace kjmgzs
             bool active = false;
             bool loadError = false;
             int hoverTraffic = -1;
-            int pressedTraffic = -1;
             RECT rect = {};          // 主窗口客户区坐标
             RECT restoreRect = {};
             POINT anchor = {};       // Dock 图标中心，主窗口客户区坐标
@@ -643,16 +641,27 @@ namespace kjmgzs
         int HitTraffic(const POINT& pt)
         {
             if (pt.y < 0 || pt.y >= kCaptionHeight) return -1;
+            const int cy = kCaptionHeight / 2;
+            int best = -1;
+            int bestDist = (kTrafficRadius + 7) * (kTrafficRadius + 7);
             for (int i = 0; i < 3; ++i)
             {
                 const int cx = kTrafficStartX + i * kTrafficGap;
-                const int cy = kCaptionHeight / 2;
                 const int dx = pt.x - cx;
                 const int dy = pt.y - cy;
-                if (dx * dx + dy * dy <= (kTrafficRadius + 4) * (kTrafficRadius + 4))
+                const int dist = dx * dx + dy * dy;
+                if (dist <= bestDist)
                 {
-                    return i;
+                    bestDist = dist;
+                    best = i;
                 }
+            }
+            // 标题栏左上角整块都能命中最近的按钮，避免像素级点不中。
+            if (best >= 0) return best;
+            if (pt.x >= 0 && pt.x <= kTrafficStartX + 2 * kTrafficGap + 16)
+            {
+                return (pt.x < kTrafficStartX + kTrafficGap / 2) ? 0
+                    : (pt.x < kTrafficStartX + kTrafficGap + kTrafficGap / 2) ? 1 : 2;
             }
             return -1;
         }
@@ -747,7 +756,7 @@ namespace kjmgzs
                 const float cx = static_cast<float>(kTrafficStartX + i * kTrafficGap);
                 const float cy = static_cast<float>(kCaptionHeight / 2);
                 Gdiplus::Color fill = win.active ? colors[i] : Gdiplus::Color(255, 92, 98, 108);
-                if (win.active && (win.hoverTraffic == i || win.pressedTraffic == i))
+                if (win.active && win.hoverTraffic == i)
                 {
                     fill = Gdiplus::Color(255,
                         (std::min)(255, fill.GetR() + 12),
@@ -758,7 +767,7 @@ namespace kjmgzs
                 g.FillEllipse(&dot, cx - kTrafficRadius, cy - kTrafficRadius,
                     kTrafficRadius * 2.0f, kTrafficRadius * 2.0f);
 
-                if (win.active && (win.hoverTraffic == i || win.pressedTraffic == i))
+                if (win.active && win.hoverTraffic == i)
                 {
                     const Gdiplus::Color symbolColor(255, 40, 28, 24);
                     Gdiplus::Pen pen(symbolColor, 1.35f);
@@ -936,9 +945,44 @@ namespace kjmgzs
                 const int hit = HitTraffic(pt);
                 if (hit >= 0)
                 {
-                    win->pressedTraffic = hit;
-                    SetCapture(hwnd);
-                    InvalidateRect(hwnd, nullptr, FALSE);
+                    // 按下即执行，不走「捕获 -> 抬起 -> 投递 WM_CLOSE -> 定时器」链路，
+                    // 任何一环被吞都不会造成按钮失效。
+                    KillTimer(hwnd, kAnimTimerId);
+                    win->anim = WebWindow::AnimKind::None;
+                    win->drag = WebWindow::DragMode::None;
+                    if (GetCapture() == hwnd) ReleaseCapture();
+                    if (hit == 0)
+                    {
+                        // 红点：同步关闭，立即释放 WebView2。
+                        if (win->controller) win->controller->put_IsVisible(FALSE);
+                        DestroyWindow(hwnd);
+                        return 0;
+                    }
+                    if (hit == 1)
+                    {
+                        // 黄点：收起到 Dock，不产生系统任务栏窗口。
+                        if (win->controller) win->controller->put_IsVisible(FALSE);
+                        ShowWindow(hwnd, SW_HIDE);
+                        win->minimized = true;
+                        win->visible = false;
+                        win->maximized = false;
+                        InvalidateRect(parent, nullptr, FALSE);
+                        return 0;
+                    }
+                    // 绿点：在主窗口工作区内最大化 / 还原。
+                    const RECT ws = WorkspaceRect(parent);
+                    if (win->maximized)
+                    {
+                        win->maximized = false;
+                        ApplyChildRect(*win, ClampToWorkspace(win->restoreRect, ws));
+                    }
+                    else
+                    {
+                        win->restoreRect = win->rect;
+                        win->maximized = true;
+                        ApplyChildRect(*win, ws);
+                    }
+                    InvalidateRect(parent, nullptr, FALSE);
                     return 0;
                 }
                 RECT client{};
@@ -977,40 +1021,9 @@ namespace kjmgzs
                 return 0;
             }
             case WM_LBUTTONUP:
-            {
-                const POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-                const int hit = HitTraffic(pt);
-                const int pressed = win->pressedTraffic;
-                win->pressedTraffic = -1;
                 win->drag = WebWindow::DragMode::None;
                 if (GetCapture() == hwnd) ReleaseCapture();
-                InvalidateRect(hwnd, nullptr, FALSE);
-                if (pressed >= 0 && hit == pressed)
-                {
-                    if (pressed == 0)
-                    {
-                        PostMessageW(hwnd, WM_CLOSE, 0, 0);
-                    }
-                    else if (pressed == 1)
-                    {
-                        // 收起到 Dock，不产生系统任务栏窗口。
-                        KillTimer(hwnd, kAnimTimerId);
-                        win->anim = WebWindow::AnimKind::Minimize;
-                        win->animStart = GetTickCount64();
-                        win->animFrom = win->rect;
-                        win->animTo = RECT{ win->anchor.x - 22, win->anchor.y - 22,
-                            win->anchor.x + 22, win->anchor.y + 22 };
-                        if (win->controller) win->controller->put_IsVisible(FALSE);
-                        SetTimer(hwnd, kAnimTimerId, kAnimFrameMs, nullptr);
-                    }
-                    else
-                    {
-                        PostMessageW(hwnd, WM_LBUTTONDBLCLK, 0,
-                            MAKELPARAM(pt.x, pt.y));
-                    }
-                }
                 return 0;
-            }
             case WM_ACTIVATE:
                 win->active = (LOWORD(wParam) != WA_INACTIVE);
                 InvalidateRect(hwnd, nullptr, FALSE);
@@ -1035,8 +1048,7 @@ namespace kjmgzs
                     const ULONGLONG elapsed = GetTickCount64() - win->animStart;
                     const auto kind = win->anim;
                     ULONGLONG duration = kOpenDuration;
-                    if (kind == WebWindow::AnimKind::Close) duration = kCloseDuration;
-                    else if (kind == WebWindow::AnimKind::Minimize ||
+                    if (kind == WebWindow::AnimKind::Minimize ||
                         kind == WebWindow::AnimKind::Restore) duration = kRestoreDuration;
                     const double raw = duration == 0 ? 1.0 :
                         (std::min)(1.0, static_cast<double>(elapsed) / static_cast<double>(duration));
@@ -1051,11 +1063,7 @@ namespace kjmgzs
                     {
                         KillTimer(hwnd, kAnimTimerId);
                         win->anim = WebWindow::AnimKind::None;
-                        if (kind == WebWindow::AnimKind::Close)
-                        {
-                            DestroyWindow(hwnd);
-                        }
-                        else if (kind == WebWindow::AnimKind::Minimize)
+                        if (kind == WebWindow::AnimKind::Minimize)
                         {
                             win->minimized = true;
                             win->visible = false;
@@ -1081,15 +1089,11 @@ namespace kjmgzs
                 }
                 break;
             case WM_CLOSE:
-                // 打开/还原动画尚未结束时也要能立即关闭，避免红点点了没反应。
+                // 兜底：任何来源的关闭请求都立即同步销毁，不依赖定时器。
                 KillTimer(hwnd, kAnimTimerId);
-                win->anim = WebWindow::AnimKind::Close;
-                win->animStart = GetTickCount64();
-                win->animFrom = win->rect;
-                win->animTo = RECT{ win->anchor.x - 22, win->anchor.y - 22,
-                    win->anchor.x + 22, win->anchor.y + 22 };
+                win->anim = WebWindow::AnimKind::None;
                 if (win->controller) win->controller->put_IsVisible(FALSE);
-                SetTimer(hwnd, kAnimTimerId, kAnimFrameMs, nullptr);
+                DestroyWindow(hwnd);
                 return 0;
             case WM_DESTROY:
                 KillTimer(hwnd, kAnimTimerId);
