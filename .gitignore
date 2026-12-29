@@ -1,0 +1,52 @@
+# Visual Studio / MSBuild 缓存与产物
+.vs/
+.vscode/
+x64/
+x86/
+Win32/
+Debug/
+Release/
+*.user
+*.suo
+*.tlog
+*.lastbuildstate
+*.recipe
+*.obj
+*.pdb
+*.ilk
+*.ipch
+*.log
+*.aps
+*.ncb
+*.sdf
+*.opensdf
+*.VC.db
+*.VC.opendb
+kjmgzs/x64/
+
+# 打包产物与中间文件
+installer-output/
+installer-assets/bootstrap/payload/
+installer-assets/bootstrap/payload.zip
+installer-assets/bootstrap/verify-temp/
+installer-assets/bootstrap/setup.res
+installer-assets/bootstrap/setup_stub.obj
+*.exe
+*.zip
+
+# 敏感配置与本地部署信息（绝不入库）
+backend/config.json
+server.txt
+.env
+.env.*
+*.local.json
+
+# 早期内嵌资源留下的重复图片副本（正式内容在 backend/content/）
+kjmgzs/bj.png
+kjmgzs/kjm.jpg
+installer-assets/kjm.jpg
+
+# 系统/工具杂项
+Thumbs.db
+Desktop.ini
+.DS_Store

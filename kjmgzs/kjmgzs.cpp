@@ -1,0 +1,2008 @@
+﻿// kjmgzs.cpp : 定义应用程序的入口点。
+//
+
+#include "framework.h"
+#include "kjmgzs.h"
+
+#include <cwchar>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <new>
+#include <sstream>
+#include <string>
+#include <vector>
+#include <objidl.h>
+#include <gdiplus.h>
+#include <winhttp.h>
+#include <shellapi.h>
+
+#pragma comment(lib, "gdiplus.lib")
+#pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "shell32.lib")
+
+#define MAX_LOADSTRING 100
+
+// 全局变量:
+HINSTANCE hInst;                                // 当前实例
+WCHAR szTitle[MAX_LOADSTRING];                  // 标题栏文本
+WCHAR szWindowClass[MAX_LOADSTRING];            // 主窗口类名
+
+// 此代码模块中包含的函数的前向声明:
+ATOM                MyRegisterClass(HINSTANCE hInstance);
+BOOL                InitInstance(HINSTANCE, int);
+LRESULT CALLBACK    WndProc(HWND, UINT, WPARAM, LPARAM);
+INT_PTR CALLBACK    About(HWND, UINT, WPARAM, LPARAM);
+
+namespace
+{
+    // 默认不内置线上部署地址或分享码；通过 --server= / KJMGZS_SERVER / exe 同目录 server.txt 配置。
+    constexpr wchar_t kDefaultServerUrl[] = L"";
+    constexpr wchar_t kDefaultShareCode[] = L"";
+    constexpr DWORD kHttpTimeoutMs = 12000;
+    constexpr size_t kMaxHttpBodyBytes = 4u * 1024u * 1024u;
+    constexpr int kPasswordEditId = IDC_PASSWORD_EDIT;
+    constexpr UINT_PTR kAnimationTimerId = 1;
+    constexpr int kCaptionHeight = 44;
+    constexpr int kCaptionButtonSize = 40;
+    constexpr int kCaptionRightMargin = 8;
+    constexpr int kCaptionButtonGap = 4;
+    constexpr int kCaptionCloseGap = 12;
+    constexpr int kCaptionButtonCount = 4;   // 0 关闭, 1 最大化, 2 最小化, 3 关于
+    int g_hoverCaptionButton = -1;
+    int g_pressedCaptionButton = -1;
+    // 碎片先停留 2 秒，再依次播放合成、图片缩小和标题显现。
+    constexpr ULONGLONG kFragmentDisplayDelay = 2000;   //时间
+    constexpr ULONGLONG kAssemblyDuration = 2200;
+    constexpr ULONGLONG kShrinkDuration = 700;
+    constexpr ULONGLONG kTitleRevealDuration = 1000;
+    constexpr ULONGLONG kAnimationDuration =
+        kAssemblyDuration + kShrinkDuration + kTitleRevealDuration;
+    constexpr ULONGLONG kCloseAnimationDuration = 3200;
+    ULONGLONG g_animationStart = 0;
+    ULONGLONG g_closeAnimationStart = 0;
+    HWND g_mainWindow = nullptr;
+    HWND g_animationWindow = nullptr;
+    bool g_closeAnimationActive = false;
+    bool g_closeHarmonyParticles = false;
+    BYTE g_closeAnimationOpacity = 255;
+    Gdiplus::Image* g_picture = nullptr;
+    Gdiplus::Image* g_closeSnapshot = nullptr;
+    constexpr std::uint32_t kCloseParticleColor = 0xff48a8ffu;
+    int g_closeOriginX = 0;
+    int g_closeOriginY = 0;
+    Gdiplus::Image* g_background = nullptr;
+    IStream* g_backgroundStream = nullptr;
+    IStream* g_pictureStream = nullptr;
+    HINTERNET g_httpSession = nullptr;
+    HDC g_layeredDc = nullptr;
+    HBITMAP g_layeredBitmap = nullptr;
+    HGDIOBJ g_previousLayeredBitmap = nullptr;
+    void* g_layeredPixels = nullptr;
+    int g_layeredWidth = 0;
+    int g_layeredHeight = 0;
+
+    struct ServerConfig
+    {
+        std::wstring host;
+        INTERNET_PORT port = 443;
+        bool secure = true;
+        std::wstring basePath = L"/";
+        std::wstring shareCode;
+    };
+
+    struct HttpResult
+    {
+        DWORD status = 0;
+        std::vector<BYTE> body;
+        std::wstring etag;
+    };
+
+    struct ContentMeta
+    {
+        std::wstring name;
+        std::wstring sha256;
+    };
+
+    enum class VerifyResult
+    {
+        Verified,
+        WrongPassword,
+        RateLimited,
+        NetworkError
+    };
+
+    std::wstring ToLowerAscii(std::wstring value)
+    {
+        for (wchar_t& ch : value)
+        {
+            if (ch >= L'A' && ch <= L'Z')
+            {
+                ch = static_cast<wchar_t>(ch - L'A' + L'a');
+            }
+        }
+        return value;
+    }
+
+    std::string ToUtf8(const std::wstring& value)
+    {
+        if (value.empty()) return {};
+        const int size = WideCharToMultiByte(CP_UTF8, 0, value.c_str(), -1, nullptr, 0, nullptr, nullptr);
+        if (size <= 0) return {};
+        std::string result(static_cast<size_t>(size - 1), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, value.c_str(), -1, &result[0], size, nullptr, nullptr);
+        return result;
+    }
+
+    std::wstring FromUtf8(const std::string& value)
+    {
+        if (value.empty()) return {};
+        const int size = MultiByteToWideChar(CP_UTF8, 0, value.c_str(), -1, nullptr, 0);
+        if (size <= 0) return {};
+        std::wstring result(static_cast<size_t>(size - 1), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, value.c_str(), -1, &result[0], size);
+        return result;
+    }
+
+    std::wstring GetExeDirectory()
+    {
+        wchar_t modulePath[MAX_PATH] = {};
+        const DWORD length = GetModuleFileNameW(nullptr, modulePath, MAX_PATH);
+        std::wstring path(modulePath, length);
+        const std::wstring::size_type separator = path.find_last_of(L"\\/");
+        if (separator != std::wstring::npos)
+        {
+            path.resize(separator + 1);
+        }
+        return path;
+    }
+
+    std::wstring GetCacheDirectory()
+    {
+        wchar_t localAppData[MAX_PATH] = {};
+        const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH);
+        std::wstring dir = (length > 0 && length < MAX_PATH)
+            ? std::wstring(localAppData, length) : GetExeDirectory();
+        dir += L"\\kjmgzs";
+        CreateDirectoryW(dir.c_str(), nullptr);
+        dir += L"\\cache";
+        CreateDirectoryW(dir.c_str(), nullptr);
+        return dir + L"\\";
+    }
+
+    bool ReadFileBytes(const std::wstring& path, std::vector<BYTE>& bytes)
+    {
+        std::ifstream file(path, std::ios::binary);
+        if (!file) return false;
+        file.seekg(0, std::ios::end);
+        const std::streamoff size = file.tellg();
+        if (size < 0 || size > static_cast<std::streamoff>(kMaxHttpBodyBytes)) return false;
+        file.seekg(0, std::ios::beg);
+        bytes.resize(static_cast<size_t>(size));
+        if (size == 0) return true;
+        return file.read(reinterpret_cast<char*>(bytes.data()), size).good();
+    }
+
+    bool WriteFileBytes(const std::wstring& path, const std::vector<BYTE>& bytes)
+    {
+        std::ofstream file(path, std::ios::binary | std::ios::trunc);
+        if (!file) return false;
+        if (!bytes.empty())
+        {
+            file.write(reinterpret_cast<const char*>(bytes.data()),
+                static_cast<std::streamsize>(bytes.size()));
+        }
+        return file.good();
+    }
+
+    std::wstring ReadTextFile(const std::wstring& path)
+    {
+        std::vector<BYTE> bytes;
+        if (!ReadFileBytes(path, bytes) || bytes.empty()) return {};
+        return FromUtf8(std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+    }
+
+    bool WriteTextFile(const std::wstring& path, const std::wstring& text)
+    {
+        const std::string utf8 = ToUtf8(text);
+        std::vector<BYTE> bytes(utf8.begin(), utf8.end());
+        return WriteFileBytes(path, bytes);
+    }
+
+    bool ParseServerUrl(const std::wstring& url, ServerConfig& config)
+    {
+        const size_t schemeEnd = url.find(L"://");
+        if (schemeEnd == std::wstring::npos) return false;
+        const std::wstring scheme = ToLowerAscii(url.substr(0, schemeEnd));
+        if (scheme != L"https" && scheme != L"http") return false;
+        config.secure = (scheme == L"https");
+        config.port = config.secure ? 443 : 80;
+        const size_t hostStart = schemeEnd + 3;
+        size_t hostEnd = url.find_first_of(L"/:", hostStart);
+        if (hostEnd == std::wstring::npos) hostEnd = url.size();
+        config.host = url.substr(hostStart, hostEnd - hostStart);
+        if (config.host.empty()) return false;
+
+        if (hostEnd < url.size() && url[hostEnd] == L':')
+        {
+            const size_t portEnd = url.find(L'/', hostEnd + 1);
+            const std::wstring portText = url.substr(hostEnd + 1,
+                portEnd == std::wstring::npos ? std::wstring::npos : portEnd - hostEnd - 1);
+            if (portText.empty()) return false;
+            unsigned long parsed = 0;
+            for (wchar_t ch : portText)
+            {
+                if (ch < L'0' || ch > L'9') return false;
+                parsed = parsed * 10 + static_cast<unsigned long>(ch - L'0');
+                if (parsed > 65535u) return false;
+            }
+            config.port = static_cast<INTERNET_PORT>(parsed);
+            hostEnd = portEnd == std::wstring::npos ? url.size() : portEnd;
+        }
+
+        if (hostEnd < url.size())
+        {
+            config.basePath = url.substr(hostEnd);
+            if (config.basePath.empty() || config.basePath.front() != L'/')
+            {
+                config.basePath.insert(config.basePath.begin(), L'/');
+            }
+            if (config.basePath.back() != L'/')
+            {
+                config.basePath.push_back(L'/');
+            }
+        }
+        else
+        {
+            config.basePath = L"/";
+        }
+        return true;
+    }
+
+    ServerConfig LoadServerConfig(int argc, wchar_t** argv)
+    {
+        ServerConfig config;
+        ParseServerUrl(kDefaultServerUrl, config);
+        config.shareCode = kDefaultShareCode;
+
+        std::wstring serverUrl;
+        std::wstring shareCode;
+        for (int index = 1; index < argc; ++index)
+        {
+            const std::wstring arg(argv[index]);
+            if (arg.rfind(L"--server=", 0) == 0) serverUrl = arg.substr(9);
+            else if (arg.rfind(L"--sharecode=", 0) == 0) shareCode = arg.substr(12);
+        }
+        if (serverUrl.empty())
+        {
+            wchar_t envUrl[1024] = {};
+            GetEnvironmentVariableW(L"KJMGZS_SERVER", envUrl, 1024);
+            serverUrl = envUrl;
+        }
+        if (shareCode.empty())
+        {
+            wchar_t envCode[256] = {};
+            GetEnvironmentVariableW(L"KJMGZS_SHARECODE", envCode, 256);
+            shareCode = envCode;
+        }
+
+        const std::wstring configText = ReadTextFile(GetExeDirectory() + L"server.txt");
+        if (!configText.empty())
+        {
+            std::wistringstream stream(configText);
+            std::wstring line;
+            while (std::getline(stream, line))
+            {
+                while (!line.empty() && (line.back() == L'\r' || line.back() == L'\n'))
+                {
+                    line.pop_back();
+                }
+                if (line.empty() || line.front() == L'#') continue;
+                if (line.rfind(L"server=", 0) == 0)
+                {
+                    if (serverUrl.empty()) serverUrl = line.substr(7);
+                }
+                else if (line.rfind(L"sharecode=", 0) == 0)
+                {
+                    if (shareCode.empty()) shareCode = line.substr(10);
+                }
+                else if (serverUrl.empty()
+                    && (line.rfind(L"http://", 0) == 0 || line.rfind(L"https://", 0) == 0))
+                {
+                    serverUrl = line;
+                }
+            }
+        }
+
+        if (!serverUrl.empty())
+        {
+            const size_t query = serverUrl.find(L'?');
+            if (query != std::wstring::npos)
+            {
+                const std::wstring tail = serverUrl.substr(query + 1);
+                const size_t pos = tail.find(L"sharecode=");
+                if (pos != std::wstring::npos)
+                {
+                    std::wstring extracted = tail.substr(pos + 10);
+                    const size_t amp = extracted.find(L'&');
+                    if (amp != std::wstring::npos) extracted.resize(amp);
+                    if (shareCode.empty()) shareCode = extracted;
+                }
+                serverUrl.resize(query);
+            }
+            ServerConfig parsed;
+            if (ParseServerUrl(serverUrl, parsed)) config = parsed;
+        }
+        config.shareCode = shareCode;
+        return config;
+    }
+
+    std::wstring BuildApiPath(const ServerConfig& config, const std::wstring& apiPath)
+    {
+        std::wstring relative = apiPath;
+        while (!relative.empty() && relative.front() == L'/')
+        {
+            relative.erase(relative.begin());
+        }
+        std::wstring full = config.basePath + relative;
+        if (!config.shareCode.empty())
+        {
+            full += (full.find(L'?') == std::wstring::npos) ? L"?sharecode=" : L"&sharecode=";
+            full += config.shareCode;
+        }
+        return full;
+    }
+
+    bool HttpRequest(HINTERNET session, const ServerConfig& config,
+        const std::wstring& method, const std::wstring& apiPath,
+        const std::string& requestBody, HttpResult& result)
+    {
+        result = HttpResult{};
+        HINTERNET connection = WinHttpConnect(session, config.host.c_str(), config.port, 0);
+        if (connection == nullptr) return false;
+        HINTERNET request = WinHttpOpenRequest(connection, method.c_str(),
+            BuildApiPath(config, apiPath).c_str(), nullptr, WINHTTP_NO_REFERER,
+            WINHTTP_DEFAULT_ACCEPT_TYPES, config.secure ? WINHTTP_FLAG_SECURE : 0);
+        if (request == nullptr)
+        {
+            WinHttpCloseHandle(connection);
+            return false;
+        }
+
+        DWORD timeout = kHttpTimeoutMs;
+        WinHttpSetOption(request, WINHTTP_OPTION_CONNECT_TIMEOUT, &timeout, sizeof(timeout));
+        WinHttpSetOption(request, WINHTTP_OPTION_SEND_TIMEOUT, &timeout, sizeof(timeout));
+        WinHttpSetOption(request, WINHTTP_OPTION_RECEIVE_TIMEOUT, &timeout, sizeof(timeout));
+
+        const wchar_t* headers = WINHTTP_NO_ADDITIONAL_HEADERS;
+        DWORD headerLength = 0;
+        const std::wstring jsonHeader = L"Content-Type: application/json; charset=utf-8\r\n";
+        if (!requestBody.empty())
+        {
+            headers = jsonHeader.c_str();
+            headerLength = static_cast<DWORD>(jsonHeader.length());
+        }
+
+        LPVOID requestData = requestBody.empty()
+            ? WINHTTP_NO_REQUEST_DATA
+            : static_cast<LPVOID>(const_cast<char*>(requestBody.data()));
+        bool ok = WinHttpSendRequest(request, headers, headerLength,
+            requestData, static_cast<DWORD>(requestBody.size()),
+            static_cast<DWORD>(requestBody.size()), 0);
+        if (ok) ok = WinHttpReceiveResponse(request, nullptr);
+        if (ok)
+        {
+            DWORD status = 0;
+            DWORD bufferLength = sizeof(status);
+            if (WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                WINHTTP_HEADER_NAME_BY_INDEX, &status, &bufferLength, WINHTTP_NO_HEADER_INDEX))
+            {
+                result.status = status;
+            }
+            wchar_t etagBuffer[128] = {};
+            DWORD etagLength = sizeof(etagBuffer);
+            if (WinHttpQueryHeaders(request, WINHTTP_QUERY_ETAG, WINHTTP_HEADER_NAME_BY_INDEX,
+                etagBuffer, &etagLength, WINHTTP_NO_HEADER_INDEX))
+            {
+                result.etag.assign(etagBuffer, etagLength / sizeof(wchar_t));
+                while (!result.etag.empty() && result.etag.back() == L'\0')
+                {
+                    result.etag.pop_back();
+                }
+            }
+            while (ok)
+            {
+                DWORD available = 0;
+                if (!WinHttpQueryDataAvailable(request, &available))
+                {
+                    ok = false;
+                    break;
+                }
+                if (available == 0) break;
+                if (available > kMaxHttpBodyBytes - result.body.size())
+                {
+                    ok = false;
+                    break;
+                }
+                const size_t offset = result.body.size();
+                result.body.resize(offset + available);
+                DWORD read = 0;
+                if (!WinHttpReadData(request, result.body.data() + offset, available, &read))
+                {
+                    ok = false;
+                    break;
+                }
+                result.body.resize(offset + read);
+                if (read == 0) break;
+            }
+        }
+        WinHttpCloseHandle(request);
+        WinHttpCloseHandle(connection);
+        return ok;
+    }
+
+    std::string ExtractJsonString(const std::string& json, size_t quoteIndex)
+    {
+        std::string value;
+        for (size_t index = quoteIndex + 1; index < json.size(); ++index)
+        {
+            if (json[index] == '\\' && index + 1 < json.size())
+            {
+                value.push_back(json[++index]);
+                continue;
+            }
+            if (json[index] == '"') break;
+            value.push_back(json[index]);
+        }
+        return value;
+    }
+
+    bool FetchContentInfo(HINTERNET session, const ServerConfig& config,
+        std::vector<ContentMeta>& result)
+    {
+        HttpResult response;
+        if (!HttpRequest(session, config, L"GET", L"/api/info", "", response)
+            || response.status != 200)
+        {
+            return false;
+        }
+        const std::string json(reinterpret_cast<const char*>(response.body.data()),
+            response.body.size());
+        const size_t listKey = json.find("\"content\"");
+        if (listKey == std::string::npos) return false;
+        const size_t arrayStart = json.find('[', listKey);
+        const size_t arrayEnd = arrayStart == std::string::npos
+            ? std::string::npos : json.find(']', arrayStart);
+        if (arrayStart == std::string::npos || arrayEnd == std::string::npos) return false;
+        const std::string list = json.substr(arrayStart + 1, arrayEnd - arrayStart - 1);
+        size_t cursor = 0;
+        while (cursor < list.size())
+        {
+            const size_t objectStart = list.find('{', cursor);
+            const size_t objectEnd = objectStart == std::string::npos
+                ? std::string::npos : list.find('}', objectStart);
+            if (objectStart == std::string::npos || objectEnd == std::string::npos) break;
+            const std::string object = list.substr(objectStart, objectEnd - objectStart);
+            ContentMeta meta;
+            const size_t nameKey = object.find("\"name\"");
+            if (nameKey != std::string::npos)
+            {
+                const size_t quote = object.find('"', nameKey + 6);
+                if (quote != std::string::npos)
+                {
+                    meta.name = FromUtf8(ExtractJsonString(object, quote));
+                }
+            }
+            const size_t shaKey = object.find("\"sha256\"");
+            if (shaKey != std::string::npos)
+            {
+                const size_t quote = object.find('"', shaKey + 8);
+                if (quote != std::string::npos)
+                {
+                    meta.sha256 = ToLowerAscii(FromUtf8(ExtractJsonString(object, quote)));
+                }
+            }
+            if (!meta.name.empty()) result.push_back(meta);
+            cursor = objectEnd + 1;
+        }
+        return !result.empty();
+    }
+
+    bool LoadImageFromBytes(const std::vector<BYTE>& bytes,
+        Gdiplus::Image*& image, IStream*& stream)
+    {
+        if (bytes.empty()) return false;
+        HGLOBAL buffer = GlobalAlloc(GMEM_MOVEABLE, bytes.size());
+        if (buffer == nullptr) return false;
+        void* locked = GlobalLock(buffer);
+        if (locked == nullptr)
+        {
+            GlobalFree(buffer);
+            return false;
+        }
+        std::memcpy(locked, bytes.data(), bytes.size());
+        GlobalUnlock(buffer);
+        if (FAILED(CreateStreamOnHGlobal(buffer, TRUE, &stream)))
+        {
+            GlobalFree(buffer);
+            return false;
+        }
+        image = Gdiplus::Image::FromStream(stream, FALSE);
+        if (image == nullptr || image->GetLastStatus() != Gdiplus::Ok)
+        {
+            delete image;
+            image = nullptr;
+            stream->Release();
+            stream = nullptr;
+            return false;
+        }
+        return true;
+    }
+
+    bool LoadContentImage(HINTERNET session, const ServerConfig& config,
+        const std::wstring& name, const std::wstring& expectedSha,
+        Gdiplus::Image*& image, IStream*& stream)
+    {
+        const std::wstring cachePath = GetCacheDirectory() + name;
+        const std::wstring shaPath = cachePath + L".sha256";
+        const std::wstring cachedSha = ToLowerAscii(ReadTextFile(shaPath));
+
+        std::vector<BYTE> bytes;
+        if (expectedSha.empty() || cachedSha == expectedSha)
+        {
+            if (ReadFileBytes(cachePath, bytes) && LoadImageFromBytes(bytes, image, stream))
+            {
+                return true;
+            }
+            bytes.clear();
+        }
+
+        HttpResult response;
+        if (HttpRequest(session, config, L"GET", L"/api/content/" + name, "", response)
+            && response.status == 200 && !response.body.empty()
+            && LoadImageFromBytes(response.body, image, stream))
+        {
+            WriteFileBytes(cachePath, response.body);
+            WriteTextFile(shaPath, expectedSha.empty() ? response.etag : expectedSha);
+            return true;
+        }
+
+        // 后端暂时不可达时允许使用已有缓存
+        if (ReadFileBytes(cachePath, bytes) && LoadImageFromBytes(bytes, image, stream))
+        {
+            return true;
+        }
+        return false;
+    }
+
+    std::string EscapeJson(const std::wstring& value)
+    {
+        const std::string utf8 = ToUtf8(value);
+        std::string escaped;
+        for (unsigned char ch : utf8)
+        {
+            switch (ch)
+            {
+            case '"': escaped += "\\\""; break;
+            case '\\': escaped += "\\\\"; break;
+            case '\b': escaped += "\\b"; break;
+            case '\f': escaped += "\\f"; break;
+            case '\n': escaped += "\\n"; break;
+            case '\r': escaped += "\\r"; break;
+            case '\t': escaped += "\\t"; break;
+            default:
+                if (ch < 0x20)
+                {
+                    char buffer[8] = {};
+                    std::snprintf(buffer, sizeof(buffer), "\\u%04x", ch);
+                    escaped += buffer;
+                }
+                else
+                {
+                    escaped.push_back(static_cast<char>(ch));
+                }
+                break;
+            }
+        }
+        return escaped;
+    }
+
+    VerifyResult VerifyPasswordOnline(HINTERNET session, const ServerConfig& config,
+        const std::wstring& password)
+    {
+        const std::string body = "{\"password\":\"" + EscapeJson(password) + "\"}";
+        HttpResult response;
+        if (!HttpRequest(session, config, L"POST", L"/api/verify", body, response))
+        {
+            return VerifyResult::NetworkError;
+        }
+        if (response.status == 200)
+        {
+            const std::string json(reinterpret_cast<const char*>(response.body.data()),
+                response.body.size());
+            if (json.find("\"ok\":true") != std::string::npos
+                || json.find("\"ok\": true") != std::string::npos)
+            {
+                return VerifyResult::Verified;
+            }
+            return VerifyResult::NetworkError;
+        }
+        if (response.status == 429) return VerifyResult::RateLimited;
+        if (response.status == 401) return VerifyResult::WrongPassword;
+        return VerifyResult::NetworkError;
+    }
+
+    void AddRoundedRectPath(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& rect, float radius)
+    {
+        const float diameter = radius * 2.0f;
+        path.AddArc(rect.X, rect.Y, diameter, diameter, 180.0f, 90.0f);
+        path.AddArc(rect.X + rect.Width - diameter, rect.Y, diameter, diameter, 270.0f, 90.0f);
+        path.AddArc(rect.X + rect.Width - diameter, rect.Y + rect.Height - diameter,
+            diameter, diameter, 0.0f, 90.0f);
+        path.AddArc(rect.X, rect.Y + rect.Height - diameter, diameter, diameter, 90.0f, 90.0f);
+        path.CloseFigure();
+    }
+
+    Gdiplus::Font MakeFont(float size, Gdiplus::FontStyle style,
+        const wchar_t* preferred, const wchar_t* fallback)
+    {
+        Gdiplus::FontFamily family(preferred);
+        if (family.GetLastStatus() == Gdiplus::Ok && family.IsAvailable())
+        {
+            return Gdiplus::Font(&family, size, style, Gdiplus::UnitPixel);
+        }
+        Gdiplus::FontFamily spare(fallback);
+        return Gdiplus::Font(&spare, size, style, Gdiplus::UnitPixel);
+    }
+
+    RECT GetCaptionButtonRect(int button, int clientWidth)
+    {
+        int right = clientWidth - kCaptionRightMargin;
+        for (int index = 0; index < button; ++index)
+        {
+            right -= kCaptionButtonSize;
+            right -= index == 0 ? kCaptionCloseGap : kCaptionButtonGap;
+        }
+        return RECT{ right - kCaptionButtonSize, 0, right, kCaptionHeight };
+    }
+
+    int HitTestCaptionButton(int x, int y, int clientWidth)
+    {
+        if (y < 0 || y >= kCaptionHeight)
+        {
+            return -1;
+        }
+        for (int button = 0; button < kCaptionButtonCount; ++button)
+        {
+            const RECT rect = GetCaptionButtonRect(button, clientWidth);
+            if (x >= rect.left && x < rect.right)
+            {
+                return button;
+            }
+        }
+        return -1;
+    }
+
+    void DrawCaptionButtons(Gdiplus::Graphics& graphics, HWND hWnd, int clientWidth)
+    {
+        graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+
+        // 半透明磨砂标题栏 + 底部分隔线
+        Gdiplus::SolidBrush captionBrush(Gdiplus::Color(220, 255, 255, 255));
+        graphics.FillRectangle(&captionBrush, 0.0f, 0.0f,
+            static_cast<Gdiplus::REAL>(clientWidth), static_cast<Gdiplus::REAL>(kCaptionHeight));
+        Gdiplus::Pen divider(Gdiplus::Color(130, 130, 195, 235), 1.0f);
+        graphics.DrawLine(&divider, 0.0f, kCaptionHeight - 0.5f,
+            static_cast<Gdiplus::REAL>(clientWidth), kCaptionHeight - 0.5f);
+
+        // 品牌小图标：蓝色渐变圆角块 + 白色斜光
+        const Gdiplus::RectF brandRect(14.0f, 10.0f, 24.0f, 24.0f);
+        Gdiplus::GraphicsPath brandPath;
+        AddRoundedRectPath(brandPath, brandRect, 6.0f);
+        Gdiplus::LinearGradientBrush brandBrush(brandRect,
+            Gdiplus::Color(255, 20, 145, 225), Gdiplus::Color(255, 98, 232, 255), 90.0f);
+        graphics.FillPath(&brandBrush, &brandPath);
+        Gdiplus::SolidBrush sparkBrush(Gdiplus::Color(235, 255, 255, 255));
+        Gdiplus::PointF spark[] = {
+            { 27.0f, 15.0f }, { 30.0f, 15.0f }, { 24.0f, 29.0f }, { 21.0f, 29.0f }
+        };
+        graphics.FillPolygon(&sparkBrush, spark, 4);
+        Gdiplus::SolidBrush sparkDot(Gdiplus::Color(220, 255, 255, 255));
+        graphics.FillEllipse(&sparkDot, 18.0f, 17.0f, 5.0f, 4.0f);
+        graphics.FillEllipse(&sparkDot, 28.0f, 23.0f, 5.0f, 4.0f);
+
+        Gdiplus::Font titleFont = MakeFont(17.0f, Gdiplus::FontStyleBold,
+            L"Microsoft YaHei UI", L"SimHei");
+        Gdiplus::SolidBrush titleBrush(Gdiplus::Color(255, 22, 82, 138));
+        Gdiplus::StringFormat titleFormat;
+        titleFormat.SetAlignment(Gdiplus::StringAlignmentNear);
+        titleFormat.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        graphics.DrawString(L"科技喵工作室", 6, &titleFont,
+            Gdiplus::RectF(46.0f, 0.0f, static_cast<Gdiplus::REAL>(clientWidth - 200),
+                static_cast<Gdiplus::REAL>(kCaptionHeight)),
+            &titleFormat, &titleBrush);
+
+        for (int button = 0; button < kCaptionButtonCount; ++button)
+        {
+            const RECT buttonRect = GetCaptionButtonRect(button, clientWidth);
+            const Gdiplus::RectF buttonBounds(
+                static_cast<Gdiplus::REAL>(buttonRect.left) + 2.0f, 4.0f,
+                static_cast<Gdiplus::REAL>(buttonRect.right - buttonRect.left) - 4.0f,
+                static_cast<Gdiplus::REAL>(kCaptionHeight) - 8.0f);
+            const bool hovered = button == g_hoverCaptionButton;
+            const bool pressed = button == g_pressedCaptionButton;
+            const bool isClose = button == 0;
+            if (hovered || pressed)
+            {
+                Gdiplus::GraphicsPath hoverPath;
+                AddRoundedRectPath(hoverPath, buttonBounds, 7.0f);
+                Gdiplus::Color hoverColor = isClose
+                    ? (pressed ? Gdiplus::Color(255, 214, 62, 62) : Gdiplus::Color(235, 232, 88, 88))
+                    : (pressed ? Gdiplus::Color(115, 95, 180, 235) : Gdiplus::Color(75, 110, 195, 255));
+                Gdiplus::SolidBrush hoverBrush(hoverColor);
+                graphics.FillPath(&hoverBrush, &hoverPath);
+            }
+
+            const float centerX = (buttonBounds.X + buttonBounds.Width / 2.0f);
+            const float centerY = (buttonBounds.Y + buttonBounds.Height / 2.0f);
+            const Gdiplus::Color iconColor = (isClose && (hovered || pressed))
+                ? Gdiplus::Color(255, 255, 255, 255) : Gdiplus::Color(255, 45, 62, 82);
+            Gdiplus::Pen iconPen(iconColor, 1.6f);
+            if (isClose)
+            {
+                graphics.DrawLine(&iconPen, centerX - 5.0f, centerY - 5.0f,
+                    centerX + 5.0f, centerY + 5.0f);
+                graphics.DrawLine(&iconPen, centerX + 5.0f, centerY - 5.0f,
+                    centerX - 5.0f, centerY + 5.0f);
+            }
+            else if (button == 1 && IsZoomed(hWnd))
+            {
+                graphics.DrawRectangle(&iconPen, centerX - 4.0f, centerY - 3.0f, 9.0f, 8.0f);
+                graphics.DrawLine(&iconPen, centerX - 6.0f, centerY - 3.0f,
+                    centerX - 6.0f, centerY + 5.0f);
+                graphics.DrawLine(&iconPen, centerX - 6.0f, centerY + 5.0f,
+                    centerX + 2.0f, centerY + 5.0f);
+            }
+            else if (button == 1)
+            {
+                graphics.DrawRectangle(&iconPen, centerX - 5.0f, centerY - 5.0f, 10.0f, 10.0f);
+            }
+            else if (button == 2)
+            {
+                graphics.DrawLine(&iconPen, centerX - 5.0f, centerY + 4.0f,
+                    centerX + 5.0f, centerY + 4.0f);
+            }
+            else
+            {
+                Gdiplus::Font aboutFont = MakeFont(15.0f, Gdiplus::FontStyleBold,
+                    L"Segoe UI", L"Arial");
+                Gdiplus::SolidBrush aboutBrush(iconColor);
+                Gdiplus::StringFormat aboutFormat;
+                aboutFormat.SetAlignment(Gdiplus::StringAlignmentCenter);
+                aboutFormat.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+                graphics.DrawString(L"?", 1, &aboutFont, buttonBounds, &aboutFormat, &aboutBrush);
+            }
+        }
+    }
+
+    void DrawStudioContent(Gdiplus::Graphics& graphics, const RECT& clientRect)
+    {
+        graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+        const int width = clientRect.right;
+        const int height = clientRect.bottom - kCaptionHeight;
+        if (width <= 0 || height <= 0)
+        {
+            return;
+        }
+
+        const int cardHeight = height * 42 / 100;
+        const double aspect = g_picture != nullptr && g_picture->GetHeight() > 0
+            ? static_cast<double>(g_picture->GetWidth()) / g_picture->GetHeight() : 1.0;
+        int cardWidth = static_cast<int>(cardHeight * aspect);
+        if (cardWidth > width * 55 / 100)
+        {
+            cardWidth = width * 55 / 100;
+        }
+        const int pictureHeight = g_picture != nullptr && g_picture->GetWidth() > 0
+            ? static_cast<int>(cardWidth / aspect) : cardHeight;
+        const int cardTop = kCaptionHeight + (height - pictureHeight - 86) / 2;
+        const int cardLeft = (width - cardWidth) / 2;
+        if (cardTop <= kCaptionHeight || cardWidth <= 0 || pictureHeight <= 0)
+        {
+            return;
+        }
+
+        // 柔和阴影 + 半透明白色玻璃卡片
+        const Gdiplus::RectF shadowRect(static_cast<Gdiplus::REAL>(cardLeft + 6),
+            static_cast<Gdiplus::REAL>(cardTop + 8),
+            static_cast<Gdiplus::REAL>(cardWidth), static_cast<Gdiplus::REAL>(pictureHeight));
+        Gdiplus::GraphicsPath shadowPath;
+        AddRoundedRectPath(shadowPath, shadowRect, 18.0f);
+        Gdiplus::SolidBrush shadowBrush(Gdiplus::Color(45, 60, 140, 195));
+        graphics.FillPath(&shadowBrush, &shadowPath);
+
+        const Gdiplus::RectF cardRect(static_cast<Gdiplus::REAL>(cardLeft),
+            static_cast<Gdiplus::REAL>(cardTop),
+            static_cast<Gdiplus::REAL>(cardWidth), static_cast<Gdiplus::REAL>(pictureHeight));
+        Gdiplus::GraphicsPath cardPath;
+        AddRoundedRectPath(cardPath, cardRect, 18.0f);
+        Gdiplus::SolidBrush cardBrush(Gdiplus::Color(205, 255, 255, 255));
+        graphics.FillPath(&cardBrush, &cardPath);
+        Gdiplus::Pen cardPen(Gdiplus::Color(140, 145, 210, 245), 1.2f);
+        graphics.DrawPath(&cardPen, &cardPath);
+        if (g_picture != nullptr && g_picture->GetLastStatus() == Gdiplus::Ok)
+        {
+            graphics.DrawImage(g_picture, cardLeft, cardTop, cardWidth, pictureHeight);
+        }
+
+        Gdiplus::FontFamily titleFamily(L"华文行楷");
+        const bool hasCalligraphy = titleFamily.GetLastStatus() == Gdiplus::Ok
+            && titleFamily.IsAvailable();
+        Gdiplus::Font titleFont = hasCalligraphy
+            ? Gdiplus::Font(&titleFamily, 38.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel)
+            : MakeFont(34.0f, Gdiplus::FontStyleBold, L"Microsoft YaHei UI", L"SimHei");
+        Gdiplus::SolidBrush titleBrush(Gdiplus::Color(255, 20, 145, 225));
+        Gdiplus::StringFormat centerFormat;
+        centerFormat.SetAlignment(Gdiplus::StringAlignmentCenter);
+        centerFormat.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        const int titleY = cardTop + pictureHeight + 14;
+        graphics.DrawString(L"科技喵工作室", 6, &titleFont,
+            Gdiplus::RectF(0.0f, static_cast<Gdiplus::REAL>(titleY),
+                static_cast<Gdiplus::REAL>(width), 52.0f),
+            &centerFormat, &titleBrush);
+
+        const wchar_t subtitle[] = L"KJMGZS  ·  科技喵工作室";
+        Gdiplus::Font subFont = MakeFont(12.0f, Gdiplus::FontStyleRegular,
+            L"Segoe UI", L"Arial");
+        Gdiplus::SolidBrush subBrush(Gdiplus::Color(210, 70, 125, 170));
+        graphics.DrawString(subtitle, static_cast<INT>(std::wcslen(subtitle)), &subFont,
+            Gdiplus::RectF(0.0f, static_cast<Gdiplus::REAL>(titleY + 46),
+                static_cast<Gdiplus::REAL>(width), 24.0f),
+            &centerFormat, &subBrush);
+    }
+
+    bool LoadContentImages(HINTERNET session, const ServerConfig& config,
+        std::wstring& failureDetail)
+    {
+        std::vector<ContentMeta> metas;
+        FetchContentInfo(session, config, metas);
+        auto findSha = [&metas](const std::wstring& name) -> std::wstring
+        {
+            for (const ContentMeta& meta : metas)
+            {
+                if (meta.name == name) return meta.sha256;
+            }
+            return {};
+        };
+
+        if (!LoadContentImage(session, config, L"bj.png", findSha(L"bj.png"),
+            g_background, g_backgroundStream))
+        {
+            failureDetail = L"无法加载背景内容 bj.png，请检查网络连接或 exe 同目录的 server.txt 配置。";
+            return false;
+        }
+        if (!LoadContentImage(session, config, L"kjm.jpg", findSha(L"kjm.jpg"),
+            g_picture, g_pictureStream))
+        {
+            failureDetail = L"无法加载主图内容 kjm.jpg，请检查网络连接或 exe 同目录的 server.txt 配置。";
+            return false;
+        }
+        return true;
+    }
+
+    void CleanupImages()
+    {
+        delete g_picture;
+        g_picture = nullptr;
+        delete g_background;
+        g_background = nullptr;
+        delete g_closeSnapshot;
+        g_closeSnapshot = nullptr;
+        if (g_pictureStream != nullptr)
+        {
+            g_pictureStream->Release();
+            g_pictureStream = nullptr;
+        }
+        if (g_backgroundStream != nullptr)
+        {
+            g_backgroundStream->Release();
+            g_backgroundStream = nullptr;
+        }
+    }
+
+    unsigned int FragmentHash(unsigned int value)
+    {
+        value ^= value >> 16;
+        value *= 0x7feb352d;
+        value ^= value >> 15;
+        value *= 0x846ca68b;
+        value ^= value >> 16;
+        return value;
+    }
+
+    // 通过逐步扩大的裁剪区域，实现标题从左向右显现。
+    void DrawStudioTitle(Gdiplus::Graphics& graphics, const Gdiplus::RectF& bounds,
+        double revealProgress)
+    {
+        if (revealProgress <= 0.0)
+        {
+            return;
+        }
+
+        const wchar_t title[] = L"科技喵工作室";
+        Gdiplus::GraphicsState state = graphics.Save();
+        graphics.SetClip(Gdiplus::RectF(bounds.X, bounds.Y,
+            bounds.Width * static_cast<float>(revealProgress), bounds.Height));
+        Gdiplus::FontFamily fontFamily(L"华文行楷");
+        const bool hasCalligraphy = fontFamily.GetLastStatus() == Gdiplus::Ok
+            && fontFamily.IsAvailable();
+        Gdiplus::Font font = hasCalligraphy
+            ? Gdiplus::Font(&fontFamily, 42.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel)
+            : MakeFont(36.0f, Gdiplus::FontStyleBold, L"Microsoft YaHei UI", L"SimHei");
+        Gdiplus::StringFormat format;
+        format.SetAlignment(Gdiplus::StringAlignmentCenter);
+        format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        Gdiplus::SolidBrush brush(Gdiplus::Color(255, 20, 145, 225));
+        graphics.DrawString(title, static_cast<INT>(std::wcslen(title)), &font,
+            bounds, &format, &brush);
+        graphics.Restore(state);
+    }
+
+    // 碎片先停留并轻微晃动，随后汇聚成图片、缩小并显示工作室名称。
+    void DrawScatteredGlass(Gdiplus::Graphics& graphics, const RECT& clientRect)
+    {
+        const ULONGLONG elapsedSinceStart = GetTickCount64() - g_animationStart;
+        const ULONGLONG elapsed = elapsedSinceStart > kFragmentDisplayDelay
+            ? elapsedSinceStart - kFragmentDisplayDelay : 0;
+        double progress = static_cast<double>(elapsed) / kAssemblyDuration;
+        if (progress > 1.0)
+        {
+            progress = 1.0;
+        }
+        const double eased = 1.0 - std::pow(1.0 - progress, 3.0);
+        graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        if (g_picture == nullptr || g_picture->GetLastStatus() != Gdiplus::Ok)
+        {
+            return;
+        }
+
+        const int columns = 8;
+        const int rows = 8;
+        const double imageAspect = static_cast<double>(g_picture->GetWidth())
+            / static_cast<double>(g_picture->GetHeight());
+        const int maxImageWidth = clientRect.right * 40 / 100;
+        const int maxImageHeight = clientRect.bottom * 50 / 100;
+        int imageWidth = maxImageWidth;
+        int imageHeight = static_cast<int>(imageWidth / imageAspect);
+        if (imageHeight > maxImageHeight)
+        {
+            imageHeight = maxImageHeight;
+            imageWidth = static_cast<int>(imageHeight * imageAspect);
+        }
+        const int imageX = (clientRect.right - imageWidth) / 2;
+        const int imageY = (clientRect.bottom - imageHeight) / 2;
+
+        // 碎片拼合后进入缩小阶段，缩小完成后开始显示标题。
+        if (elapsed >= kAssemblyDuration)
+        {
+            double shrinkProgress = static_cast<double>(elapsed - kAssemblyDuration)
+                / kShrinkDuration;
+            if (shrinkProgress > 1.0)
+            {
+                shrinkProgress = 1.0;
+            }
+            const double easedShrink = 1.0 - std::pow(1.0 - shrinkProgress, 3.0);
+            const int finalWidth = imageWidth * 7 / 10;
+            const int finalHeight = imageHeight * 7 / 10;
+            const int currentWidth = imageWidth - static_cast<int>((imageWidth - finalWidth) * easedShrink);
+            const int currentHeight = imageHeight - static_cast<int>((imageHeight - finalHeight) * easedShrink);
+            const int finalY = (clientRect.bottom - finalHeight - 80) / 2;
+            const int currentY = imageY + static_cast<int>((finalY - imageY) * easedShrink);
+            const int currentX = (clientRect.right - currentWidth) / 2;
+            Gdiplus::Rect pictureRect(currentX, currentY, currentWidth, currentHeight);
+            graphics.DrawImage(g_picture, pictureRect);
+
+            if (shrinkProgress >= 1.0)
+            {
+                double revealProgress = static_cast<double>(elapsed - kAssemblyDuration - kShrinkDuration)
+                    / kTitleRevealDuration;
+                if (revealProgress > 1.0)
+                {
+                    revealProgress = 1.0;
+                }
+                const float titleWidth = static_cast<float>(clientRect.right * 60 / 100);
+                const Gdiplus::RectF titleBounds(
+                    (clientRect.right - titleWidth) / 2.0f,
+                    static_cast<float>(finalY + finalHeight + 12),
+                    titleWidth, 64.0f);
+                DrawStudioTitle(graphics, titleBounds, revealProgress);
+            }
+            return;
+        }
+
+        Gdiplus::PointF vertices[(columns + 1) * (rows + 1)];
+        for (int row = 0; row <= rows; ++row)
+        {
+            for (int column = 0; column <= columns; ++column)
+            {
+                const int index = row * (columns + 1) + column;
+                const int baseX = imageX + column * imageWidth / columns;
+                const int baseY = imageY + row * imageHeight / rows;
+                int jitterX = 0;
+                int jitterY = 0;
+                if (column > 0 && column < columns)
+                {
+                    const int cellWidth = imageWidth / columns;
+                    jitterX = static_cast<int>(FragmentHash(index * 31 + 7)
+                        % static_cast<unsigned int>(cellWidth / 3 + 1)) - cellWidth / 6;
+                }
+                if (row > 0 && row < rows)
+                {
+                    const int cellHeight = imageHeight / rows;
+                    jitterY = static_cast<int>(FragmentHash(index * 47 + 13)
+                        % static_cast<unsigned int>(cellHeight / 3 + 1)) - cellHeight / 6;
+                }
+                vertices[index] = Gdiplus::PointF(
+                    static_cast<float>(baseX + jitterX),
+                    static_cast<float>(baseY + jitterY));
+            }
+        }
+
+        unsigned int fragmentIndex = 0;
+        for (int row = 0; row < rows; ++row)
+        {
+            for (int column = 0; column < columns; ++column)
+            {
+                const int topLeft = row * (columns + 1) + column;
+                const int topRight = topLeft + 1;
+                const int bottomLeft = topLeft + columns + 1;
+                const int bottomRight = bottomLeft + 1;
+                Gdiplus::PointF triangles[2][3] = {
+                    { vertices[topLeft], vertices[topRight], vertices[bottomRight] },
+                    { vertices[topLeft], vertices[bottomRight], vertices[bottomLeft] }
+                };
+
+                for (int half = 0; half < 2; ++half, ++fragmentIndex)
+                {
+                    const unsigned int seed = fragmentIndex + 1;
+                    const float targetCenterX = (triangles[half][0].X
+                        + triangles[half][1].X + triangles[half][2].X) / 3.0f;
+                    const float targetCenterY = (triangles[half][0].Y
+                        + triangles[half][1].Y + triangles[half][2].Y) / 3.0f;
+                    const int scatterWidth = imageWidth * 20 / 10;
+                    const int scatterHeight = imageHeight * 3 / 2;
+                    const float startCenterX = static_cast<float>(imageX + imageWidth / 2
+                        - scatterWidth / 2 + static_cast<int>(FragmentHash(seed * 19)
+                            % static_cast<unsigned int>(scatterWidth > 0 ? scatterWidth : 1)));
+                    const float startCenterY = static_cast<float>(imageY + imageHeight / 2
+                        - scatterHeight / 2 + static_cast<int>(FragmentHash(seed * 37)
+                            % static_cast<unsigned int>(scatterHeight > 0 ? scatterHeight : 1)));
+                    float offsetX = static_cast<float>((startCenterX - targetCenterX) * (1.0 - eased));
+                    float offsetY = static_cast<float>((startCenterY - targetCenterY) * (1.0 - eased));
+                    if (elapsedSinceStart < kFragmentDisplayDelay)
+                    {
+                        const ULONGLONG remainingDelay = kFragmentDisplayDelay - elapsedSinceStart;
+                        const float fade = remainingDelay < 200
+                            ? static_cast<float>(remainingDelay) / 200.0f : 1.0f;
+                        const double phase = elapsedSinceStart / 180.0 + seed * 1.73;
+                        offsetX += static_cast<float>(std::sin(phase) * 4.0 * fade);
+                        offsetY += static_cast<float>(std::cos(phase * 0.83) * 4.0 * fade);
+                    }
+                    Gdiplus::PointF piece[3];
+                    for (int vertex = 0; vertex < 3; ++vertex)
+                    {
+                        piece[vertex] = Gdiplus::PointF(
+                            triangles[half][vertex].X + offsetX,
+                            triangles[half][vertex].Y + offsetY);
+                    }
+
+                    Gdiplus::GraphicsPath clipPath;
+                    clipPath.AddPolygon(piece, 3);
+                    graphics.SetClip(&clipPath);
+                    Gdiplus::Rect imageRect(
+                        imageX + static_cast<int>(offsetX),
+                        imageY + static_cast<int>(offsetY),
+                        imageWidth, imageHeight);
+                    graphics.DrawImage(g_picture, imageRect);
+                    Gdiplus::SolidBrush glassTint(Gdiplus::Color(18, 185, 220, 255));
+                    graphics.FillPolygon(&glassTint, piece, 3);
+                    graphics.ResetClip();
+
+                    if (progress < 1.0)
+                    {
+                        Gdiplus::Pen outline(Gdiplus::Color(150, 145, 195, 235), 1.4f);
+                        graphics.DrawPolygon(&outline, piece, 3);
+                        if (fragmentIndex % 5 == 0)
+                        {
+                            Gdiplus::Pen shine(Gdiplus::Color(110, 225, 245, 255), 1.0f);
+                            graphics.DrawLine(&shine, piece[0], piece[1]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    bool CaptureMainWindowForClose(HWND hWnd)
+    {
+        RECT clientRect = {};
+        if (!GetClientRect(hWnd, &clientRect))
+        {
+            return false;
+        }
+
+        const int width = clientRect.right - clientRect.left;
+        const int height = clientRect.bottom - clientRect.top;
+        POINT screenOrigin = { clientRect.left, clientRect.top };
+        if (width <= 0 || height <= 0 || !ClientToScreen(hWnd, &screenOrigin))
+        {
+            return false;
+        }
+
+        auto* snapshot = new Gdiplus::Bitmap(width, height, PixelFormat32bppPARGB);
+        if (snapshot->GetLastStatus() != Gdiplus::Ok)
+        {
+            delete snapshot;
+            return false;
+        }
+
+        {
+            Gdiplus::Graphics snapshotGraphics(snapshot);
+            snapshotGraphics.Clear(Gdiplus::Color(255, 245, 248, 255));
+            if (g_background != nullptr && g_background->GetLastStatus() == Gdiplus::Ok)
+            {
+                snapshotGraphics.DrawImage(g_background, Gdiplus::Rect(0, 0, width, height));
+            }
+            DrawCaptionButtons(snapshotGraphics, hWnd, width);
+        }
+
+        delete g_closeSnapshot;
+        g_closeSnapshot = snapshot;
+        g_closeOriginX = screenOrigin.x;
+        g_closeOriginY = screenOrigin.y;
+        return true;
+    }
+
+    void DrawDustDisintegration()
+    {
+        if (g_layeredPixels == nullptr || g_closeSnapshot == nullptr)
+        {
+            return;
+        }
+
+        const int width = g_layeredWidth;
+        const int height = g_layeredHeight;
+        const int sourceWindowWidth = static_cast<int>(g_closeSnapshot->GetWidth());
+        const double elapsedProgress = static_cast<double>(
+            GetTickCount64() - g_closeAnimationStart) / kCloseAnimationDuration;
+        const double progress = elapsedProgress < 1.0 ? elapsedProgress : 1.0;
+        constexpr double scatterEnd = 0.22;
+        const double scatterProgress = progress < scatterEnd ? progress / scatterEnd : 1.0;
+        const double scatterEase = 1.0 - std::pow(1.0 - scatterProgress, 2.0);
+        const double travelProgress = progress <= scatterEnd ? 0.0
+            : (progress - scatterEnd) / (1.0 - scatterEnd);
+        const double verticalProgress = travelProgress < 0.55
+            ? travelProgress / 0.55 : 1.0;
+        const double verticalEase = 1.0 - std::pow(1.0 - verticalProgress, 2.0);
+        const double fadeProgress = progress > 0.90
+            ? (progress - 0.90) / 0.10 : 0.0;
+        g_closeAnimationOpacity = 255;
+
+        const size_t pixelCount = static_cast<size_t>(width) * height;
+        std::memset(g_layeredPixels, 0, pixelCount * sizeof(std::uint32_t));
+        auto* destinationPixels = static_cast<std::uint32_t*>(g_layeredPixels);
+
+        const int columns = 64;
+        const int rows = 40;
+        static constexpr unsigned char glow[5][5] = {
+            { 18, 38, 48, 38, 18 },
+            { 38, 90, 130, 90, 38 },
+            { 48, 130, 220, 130, 48 },
+            { 38, 90, 130, 90, 38 },
+            { 18, 38, 48, 38, 18 }
+        };
+        const double particleFade = 1.0 - fadeProgress;
+        for (int row = 0; row < rows; ++row)
+        {
+            const int sourceTop = row * height / rows;
+            const int sourceBottom = (row + 1) * height / rows;
+            for (int column = 0; column < columns; ++column)
+            {
+                const int sourceLeft = column * sourceWindowWidth / columns;
+                const int sourceRight = (column + 1) * sourceWindowWidth / columns;
+                const int sourceWidth = sourceRight - sourceLeft;
+                const int sourceHeight = sourceBottom - sourceTop;
+                if (sourceWidth <= 0 || sourceHeight <= 0) continue;
+
+                const unsigned int seed = FragmentHash(
+                    static_cast<unsigned int>(row * columns + column + 1));
+                const double angle = static_cast<double>(seed % 6283u) / 1000.0;
+                const double spread = 26.0 + static_cast<double>((seed >> 8) % 35u);
+                const double scatterX = std::cos(angle) * spread * scatterEase;
+                const double scatterY = std::sin(angle) * spread * scatterEase;
+                const int sourceCenterX = sourceLeft + sourceWidth / 2;
+                const int sourceCenterY = sourceTop + sourceHeight / 2;
+                const int scatteredCenterX = sourceCenterX + static_cast<int>(scatterX);
+                const int scatteredCenterY = sourceCenterY + static_cast<int>(scatterY);
+                const int minimumParticleBandHeight = (height < 50) ? height : 50;
+                const int targetCenterY = height / 2
+                    + (row * 2 - (rows - 1)) * minimumParticleBandHeight / (2 * (rows - 1));
+                const double horizontalTravelDistance = width + sourceWindowWidth + 32.0;
+                const double horizontalSpeed = 0.96
+                    + static_cast<double>((seed >> 16) % 81u) / 1000.0;
+                int centerX = scatteredCenterX
+                    + static_cast<int>(horizontalTravelDistance * travelProgress * horizontalSpeed);
+                int centerY = scatteredCenterY
+                    + static_cast<int>((targetCenterY - scatteredCenterY) * verticalEase);
+                double particleOpacity = particleFade;
+                std::uint32_t particleColor = kCloseParticleColor;
+                int dotRadius = travelProgress > 0.82 ? 1 : 2;
+                if (g_closeHarmonyParticles)
+                {
+                    const double flowPhase = travelProgress * 6.0 + angle;
+                    const double sidewaysFlow = std::sin(flowPhase) * (12.0 + spread * 0.35);
+                    const double upwardFlow = height * 0.62 * travelProgress
+                        * (0.78 + static_cast<double>((seed >> 12) % 45u) / 100.0);
+                    centerX += static_cast<int>(sidewaysFlow);
+                    centerY = scatteredCenterY - static_cast<int>(upwardFlow)
+                        + static_cast<int>(std::sin(flowPhase * 0.7) * 14.0);
+                    const double harmonyFade = progress > 0.72
+                        ? (progress - 0.72) / 0.28 : 0.0;
+                    particleOpacity = 1.0 - harmonyFade;
+                    dotRadius = (seed & 3u) == 0 ? 1 : 2;
+                    switch ((seed >> 5) % 3u)
+                    {
+                    case 0: particleColor = 0xff48a8ffu; break;
+                    case 1: particleColor = 0xff62e8ffu; break;
+                    default: particleColor = 0xffa0eaffu; break;
+                    }
+                }
+                const int colorAlpha = static_cast<int>(255.0 * particleOpacity);
+                const int colorRed = static_cast<int>((particleColor >> 16) & 0xffu);
+                const int colorGreen = static_cast<int>((particleColor >> 8) & 0xffu);
+                const int colorBlue = static_cast<int>(particleColor & 0xffu);
+
+                for (int offsetY = -dotRadius; offsetY <= dotRadius; ++offsetY)
+                {
+                    const int y = centerY + offsetY;
+                    if (y < 0 || y >= height) continue;
+                    for (int offsetX = -dotRadius; offsetX <= dotRadius; ++offsetX)
+                    {
+                        const int x = centerX + offsetX;
+                        if (x < 0 || x >= width) continue;
+                        const int glowX = offsetX + 2;
+                        const int glowY = offsetY + 2;
+                        const unsigned int alpha = static_cast<unsigned int>(
+                            glow[glowY][glowX] * colorAlpha / 255);
+                        if (alpha == 0) continue;
+                        const size_t index = static_cast<size_t>(y) * width + x;
+                        const std::uint32_t oldPixel = destinationPixels[index];
+                        const unsigned int inverseAlpha = 255u - alpha;
+                        const unsigned int oldAlpha = oldPixel >> 24;
+                        const unsigned int outAlpha = alpha
+                            + oldAlpha * inverseAlpha / 255u;
+                        const unsigned int red = colorRed * alpha / 255u
+                            + ((oldPixel >> 16) & 0xffu) * inverseAlpha / 255u;
+                        const unsigned int green = colorGreen * alpha / 255u
+                            + ((oldPixel >> 8) & 0xffu) * inverseAlpha / 255u;
+                        const unsigned int blue = colorBlue * alpha / 255u
+                            + (oldPixel & 0xffu) * inverseAlpha / 255u;
+                        destinationPixels[index] = (outAlpha << 24)
+                            | (red << 16) | (green << 8) | blue;
+                    }
+                }
+            }
+        }
+    }
+
+    bool CreateLayeredSurface(int width, int height)
+    {
+        BITMAPINFO bitmapInfo = {};
+        bitmapInfo.bmiHeader.biSize = sizeof(bitmapInfo.bmiHeader);
+        bitmapInfo.bmiHeader.biWidth = width;
+        bitmapInfo.bmiHeader.biHeight = -height;
+        bitmapInfo.bmiHeader.biPlanes = 1;
+        bitmapInfo.bmiHeader.biBitCount = 32;
+        bitmapInfo.bmiHeader.biCompression = BI_RGB;
+
+        g_layeredDc = CreateCompatibleDC(nullptr);
+        g_layeredBitmap = CreateDIBSection(g_layeredDc, &bitmapInfo, DIB_RGB_COLORS,
+            &g_layeredPixels, nullptr, 0);
+        if (g_layeredDc == nullptr || g_layeredBitmap == nullptr || g_layeredPixels == nullptr)
+        {
+            if (g_layeredBitmap != nullptr)
+            {
+                DeleteObject(g_layeredBitmap);
+                g_layeredBitmap = nullptr;
+            }
+            if (g_layeredDc != nullptr)
+            {
+                DeleteDC(g_layeredDc);
+                g_layeredDc = nullptr;
+            }
+            g_layeredPixels = nullptr;
+            return false;
+        }
+
+        g_previousLayeredBitmap = SelectObject(g_layeredDc, g_layeredBitmap);
+        g_layeredWidth = width;
+        g_layeredHeight = height;
+        return true;
+    }
+
+    void DestroyLayeredSurface()
+    {
+        if (g_layeredDc != nullptr && g_previousLayeredBitmap != nullptr)
+        {
+            SelectObject(g_layeredDc, g_previousLayeredBitmap);
+        }
+        if (g_layeredBitmap != nullptr)
+        {
+            DeleteObject(g_layeredBitmap);
+        }
+        if (g_layeredDc != nullptr)
+        {
+            DeleteDC(g_layeredDc);
+        }
+        g_layeredDc = nullptr;
+        g_layeredBitmap = nullptr;
+        g_previousLayeredBitmap = nullptr;
+        g_layeredPixels = nullptr;
+        g_layeredWidth = 0;
+        g_layeredHeight = 0;
+    }
+
+    void UpdateLayeredAnimation(HWND hWnd)
+    {
+        RECT clientRect;
+        GetClientRect(hWnd, &clientRect);
+        const int width = clientRect.right;
+        const int height = clientRect.bottom;
+        if (width <= 0 || height <= 0)
+        {
+            return;
+        }
+        if (g_layeredDc == nullptr || width != g_layeredWidth || height != g_layeredHeight)
+        {
+            DestroyLayeredSurface();
+            if (!CreateLayeredSurface(width, height))
+            {
+                return;
+            }
+        }
+
+        if (g_closeAnimationActive)
+        {
+            DrawDustDisintegration();
+        }
+        else
+        {
+            Gdiplus::Bitmap canvas(width, height, width * 4,
+                PixelFormat32bppPARGB, static_cast<BYTE*>(g_layeredPixels));
+            Gdiplus::Graphics graphics(&canvas);
+            graphics.Clear(Gdiplus::Color(0, 0, 0, 0));
+            DrawScatteredGlass(graphics, clientRect);
+        }
+
+        RECT windowRect = {};
+        if (!GetWindowRect(hWnd, &windowRect))
+        {
+            return;
+        }
+        POINT destination = { windowRect.left, windowRect.top };
+        POINT source = {};
+        SIZE size = { width, height };
+        const BYTE opacity = g_closeAnimationActive ? g_closeAnimationOpacity : 255;
+        BLENDFUNCTION blend = { AC_SRC_OVER, 0, opacity, AC_SRC_ALPHA };
+        UpdateLayeredWindow(hWnd, nullptr, &destination, &size, g_layeredDc,
+            &source, 0, &blend, ULW_ALPHA);
+    }
+
+    struct PasswordDialogData
+    {
+        HINTERNET session = nullptr;
+        ServerConfig config;
+        bool authenticated = false;
+    };
+
+    INT_PTR CALLBACK PasswordDialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)
+    {
+        auto* data = reinterpret_cast<PasswordDialogData*>(GetWindowLongPtrW(hDlg, GWLP_USERDATA));
+
+        switch (message)
+        {
+        case WM_INITDIALOG:
+            SetWindowLongPtrW(hDlg, GWLP_USERDATA, lParam);
+            SetFocus(GetDlgItem(hDlg, kPasswordEditId));
+            AnimateWindow(hDlg, 260, AW_BLEND | AW_ACTIVATE);
+            return FALSE;
+
+        case WM_COMMAND:
+            if (LOWORD(wParam) == IDOK)
+            {
+                wchar_t enteredPassword[128] = {};
+                GetDlgItemTextW(hDlg, kPasswordEditId, enteredPassword,
+                    static_cast<int>(sizeof(enteredPassword) / sizeof(enteredPassword[0])));
+
+                SetCursor(LoadCursor(nullptr, IDC_WAIT));
+                VerifyResult result = VerifyResult::NetworkError;
+                if (data != nullptr && data->session != nullptr)
+                {
+                    result = VerifyPasswordOnline(data->session, data->config, enteredPassword);
+                }
+                SetCursor(LoadCursor(nullptr, IDC_ARROW));
+
+                if (result == VerifyResult::Verified)
+                {
+                    if (data != nullptr)
+                    {
+                        data->authenticated = true;
+                    }
+                    EndDialog(hDlg, IDOK);
+                }
+                else
+                {
+                    if (result == VerifyResult::RateLimited)
+                    {
+                        MessageBoxW(hDlg, L"尝试过于频繁，请稍后再试。", L"科技喵工作室",
+                            MB_ICONWARNING | MB_OK);
+                    }
+                    else if (result == VerifyResult::NetworkError)
+                    {
+                        MessageBoxW(hDlg, L"无法连接验证服务，请检查网络或 server.txt 配置。",
+                            L"科技喵工作室", MB_ICONWARNING | MB_OK);
+                    }
+                    EndDialog(hDlg, IDCANCEL);
+                }
+                return TRUE;
+            }
+
+            if (LOWORD(wParam) == IDCANCEL)
+            {
+                EndDialog(hDlg, IDCANCEL);
+                return TRUE;
+            }
+            break;
+        }
+
+        return FALSE;
+    }
+
+    bool ShowPasswordDialog(HINSTANCE hInstance, HINTERNET session, const ServerConfig& config)
+    {
+        PasswordDialogData data;
+        data.session = session;
+        data.config = config;
+        DialogBoxParamW(hInstance, MAKEINTRESOURCE(IDD_PASSWORD_DIALOG), nullptr,
+            PasswordDialogProc, reinterpret_cast<LPARAM>(&data));
+        return data.authenticated;
+    }
+}
+
+int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
+                     _In_opt_ HINSTANCE hPrevInstance,
+                     _In_ LPWSTR    lpCmdLine,
+                     _In_ int       nCmdShow)
+{
+    UNREFERENCED_PARAMETER(hPrevInstance);
+    UNREFERENCED_PARAMETER(lpCmdLine);
+
+    Gdiplus::GdiplusStartupInput gdiplusStartupInput;
+    ULONG_PTR gdiplusToken = 0;
+    Gdiplus::GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, nullptr);
+
+    int argc = 0;
+    wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    const ServerConfig serverConfig = LoadServerConfig(argc, argv != nullptr ? argv : nullptr);
+    if (argv != nullptr) LocalFree(argv);
+
+    g_httpSession = WinHttpOpen(L"KJMGZS/2.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+
+    std::wstring failureDetail;
+    if (!LoadContentImages(g_httpSession, serverConfig, failureDetail))
+    {
+        MessageBoxW(nullptr, failureDetail.c_str(), L"无法加载内容", MB_ICONERROR | MB_OK);
+        if (g_httpSession != nullptr)
+        {
+            WinHttpCloseHandle(g_httpSession);
+            g_httpSession = nullptr;
+        }
+        CleanupImages();
+        Gdiplus::GdiplusShutdown(gdiplusToken);
+        return 1;
+    }
+
+    if (!ShowPasswordDialog(hInstance, g_httpSession, serverConfig))
+    {
+        if (g_httpSession != nullptr)
+        {
+            WinHttpCloseHandle(g_httpSession);
+            g_httpSession = nullptr;
+        }
+        CleanupImages();
+        Gdiplus::GdiplusShutdown(gdiplusToken);
+        return 0;
+    }
+
+    // 初始化全局字符串
+    LoadStringW(hInstance, IDS_APP_TITLE, szTitle, MAX_LOADSTRING);
+    LoadStringW(hInstance, IDC_KJMGZS, szWindowClass, MAX_LOADSTRING);
+    MyRegisterClass(hInstance);
+
+    // 执行应用程序初始化:
+    if (!InitInstance (hInstance, nCmdShow))
+    {
+        if (g_httpSession != nullptr)
+        {
+            WinHttpCloseHandle(g_httpSession);
+            g_httpSession = nullptr;
+        }
+        CleanupImages();
+        Gdiplus::GdiplusShutdown(gdiplusToken);
+        return FALSE;
+    }
+
+    HACCEL hAccelTable = LoadAccelerators(hInstance, MAKEINTRESOURCE(IDC_KJMGZS));
+
+    MSG msg;
+
+    // 主消息循环:
+    while (GetMessage(&msg, nullptr, 0, 0))
+    {
+        if (!TranslateAccelerator(msg.hwnd, hAccelTable, &msg))
+        {
+            TranslateMessage(&msg);
+            DispatchMessage(&msg);
+        }
+    }
+
+    if (g_httpSession != nullptr)
+    {
+        WinHttpCloseHandle(g_httpSession);
+        g_httpSession = nullptr;
+    }
+    CleanupImages();
+    Gdiplus::GdiplusShutdown(gdiplusToken);
+    return (int) msg.wParam;
+}
+
+
+
+//
+//  函数: MyRegisterClass()
+//
+//  目标: 注册窗口类。
+//
+ATOM MyRegisterClass(HINSTANCE hInstance)
+{
+    WNDCLASSEXW wcex;
+
+    wcex.cbSize = sizeof(WNDCLASSEX);
+
+    wcex.style          = CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW;
+    wcex.lpfnWndProc    = WndProc;
+    wcex.cbClsExtra     = 0;
+    wcex.cbWndExtra     = 0;
+    wcex.hInstance      = hInstance;
+    wcex.hIcon          = LoadIcon(hInstance, MAKEINTRESOURCE(IDI_KJMGZS));
+    wcex.hCursor        = LoadCursor(nullptr, IDC_ARROW);
+    wcex.hbrBackground  = (HBRUSH)(COLOR_WINDOW+1);
+    wcex.lpszMenuName   = nullptr;
+    wcex.lpszClassName  = szWindowClass;
+    wcex.hIconSm        = LoadIcon(wcex.hInstance, MAKEINTRESOURCE(IDI_SMALL));
+
+    return RegisterClassExW(&wcex);
+}
+
+//
+//   函数: InitInstance(HINSTANCE, int)
+//
+//   目标: 保存实例句柄并创建主窗口
+//
+//   注释:
+//
+//        在此函数中，我们在全局变量中保存实例句柄并
+//        创建和显示主程序窗口。
+//
+BOOL InitInstance(HINSTANCE hInstance, int nCmdShow)
+{
+   UNREFERENCED_PARAMETER(nCmdShow);
+   hInst = hInstance; // 将实例句柄存储在全局变量中
+
+   const DWORD mainWindowStyle = WS_OVERLAPPED | WS_THICKFRAME
+       | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+   g_mainWindow = CreateWindowW(szWindowClass, szTitle, mainWindowStyle,
+      CW_USEDEFAULT, 0, CW_USEDEFAULT, 0, nullptr, nullptr, hInstance, nullptr);
+
+   if (!g_mainWindow)
+   {
+      return FALSE;
+   }
+
+   LONG_PTR currentWindowStyle = GetWindowLongPtrW(g_mainWindow, GWL_STYLE);
+   currentWindowStyle &= ~static_cast<LONG_PTR>(WS_CAPTION);
+   SetWindowLongPtrW(g_mainWindow, GWL_STYLE, currentWindowStyle);
+   SetWindowPos(g_mainWindow, nullptr, 0, 0, 0, 0,
+      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+
+   g_animationWindow = CreateWindowExW(
+      WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+      szWindowClass, L"", WS_POPUP,
+      0, 0, GetSystemMetrics(SM_CXVIRTUALSCREEN),
+      GetSystemMetrics(SM_CYVIRTUALSCREEN), nullptr, nullptr, hInstance, nullptr);
+
+   if (!g_animationWindow)
+   {
+       DestroyWindow(g_mainWindow);
+       g_mainWindow = nullptr;
+       return FALSE;
+   }
+
+   const int screenX = GetSystemMetrics(SM_XVIRTUALSCREEN);
+   const int screenY = GetSystemMetrics(SM_YVIRTUALSCREEN);
+   const int screenWidth = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+   const int screenHeight = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+   SetWindowPos(g_animationWindow, HWND_TOPMOST, screenX, screenY,
+      screenWidth, screenHeight, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+
+   // 图片已在此之前加载完成；从碎片开始显示时计时，至少停留两秒再合成。
+   g_animationStart = GetTickCount64();
+   SetTimer(g_animationWindow, kAnimationTimerId, 16, nullptr);
+   ShowWindow(g_animationWindow, SW_SHOW);
+   UpdateWindow(g_animationWindow);
+
+   return TRUE;
+}
+
+//
+//  函数: WndProc(HWND, UINT, WPARAM, LPARAM)
+//
+//  目标: 处理主窗口的消息。
+//
+//  WM_COMMAND  - 处理应用程序菜单
+//  WM_PAINT    - 绘制主窗口
+//  WM_DESTROY  - 发送退出消息并返回
+//
+//
+LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    switch (message)
+    {
+    case WM_CREATE:
+        break;
+    case WM_NCHITTEST:
+        if (hWnd == g_mainWindow)
+        {
+            const LRESULT hit = DefWindowProc(hWnd, message, wParam, lParam);
+            if (hit != HTCLIENT)
+            {
+                return hit;
+            }
+            POINT point = {
+                static_cast<short>(LOWORD(lParam)),
+                static_cast<short>(HIWORD(lParam))
+            };
+            ScreenToClient(hWnd, &point);
+            RECT clientRect;
+            GetClientRect(hWnd, &clientRect);
+            if (point.y >= 0 && point.y < kCaptionHeight)
+            {
+                return HitTestCaptionButton(point.x, point.y, clientRect.right) >= 0
+                    ? HTCLIENT : HTCAPTION;
+            }
+            return HTCLIENT;
+        }
+        break;
+    case WM_MOUSEMOVE:
+        if (hWnd == g_mainWindow)
+        {
+            TRACKMOUSEEVENT tracking = { sizeof(TRACKMOUSEEVENT), TME_LEAVE, hWnd, 0 };
+            TrackMouseEvent(&tracking);
+            POINT point = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
+            RECT clientRect;
+            GetClientRect(hWnd, &clientRect);
+            const int hoverButton = HitTestCaptionButton(point.x, point.y, clientRect.right);
+            if (hoverButton != g_hoverCaptionButton)
+            {
+                g_hoverCaptionButton = hoverButton;
+                InvalidateRect(hWnd, nullptr, FALSE);
+            }
+        }
+        break;
+    case WM_MOUSELEAVE:
+        if (hWnd == g_mainWindow && g_hoverCaptionButton != -1)
+        {
+            g_hoverCaptionButton = -1;
+            InvalidateRect(hWnd, nullptr, FALSE);
+        }
+        break;
+    case WM_LBUTTONDOWN:
+        if (hWnd == g_mainWindow)
+        {
+            POINT point = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
+            RECT clientRect;
+            GetClientRect(hWnd, &clientRect);
+            const int button = HitTestCaptionButton(point.x, point.y, clientRect.right);
+            if (button >= 0)
+            {
+                g_pressedCaptionButton = button;
+                SetCapture(hWnd);
+                InvalidateRect(hWnd, nullptr, FALSE);
+                return 0;
+            }
+            if (point.y >= 0 && point.y < kCaptionHeight)
+            {
+                ReleaseCapture();
+                POINT screenPoint = point;
+                ClientToScreen(hWnd, &screenPoint);
+                SendMessageW(hWnd, WM_NCLBUTTONDOWN, HTCAPTION,
+                    MAKELPARAM(screenPoint.x, screenPoint.y));
+                return 0;
+            }
+        }
+        break;
+    case WM_LBUTTONDBLCLK:
+        if (hWnd == g_mainWindow)
+        {
+            POINT point = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
+            RECT clientRect;
+            GetClientRect(hWnd, &clientRect);
+            if (point.y >= 0 && point.y < kCaptionHeight
+                && HitTestCaptionButton(point.x, point.y, clientRect.right) < 0)
+            {
+                ShowWindow(hWnd, IsZoomed(hWnd) ? SW_RESTORE : SW_MAXIMIZE);
+                return 0;
+            }
+        }
+        break;
+    case WM_LBUTTONUP:
+        if (hWnd == g_mainWindow && g_pressedCaptionButton >= 0)
+        {
+            POINT point = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
+            RECT clientRect;
+            GetClientRect(hWnd, &clientRect);
+            const int pressedButton = g_pressedCaptionButton;
+            const bool activate = HitTestCaptionButton(point.x, point.y, clientRect.right) == pressedButton;
+            g_pressedCaptionButton = -1;
+            ReleaseCapture();
+            InvalidateRect(hWnd, nullptr, FALSE);
+            if (activate)
+            {
+                if (pressedButton == 0)
+                {
+                    SendMessageW(hWnd, WM_SYSCOMMAND, SC_CLOSE, 0);
+                }
+                else if (pressedButton == 1)
+                {
+                    ShowWindow(hWnd, IsZoomed(hWnd) ? SW_RESTORE : SW_MAXIMIZE);
+                }
+                else if (pressedButton == 2)
+                {
+                    ShowWindow(hWnd, SW_MINIMIZE);
+                }
+                else
+                {
+                    DialogBox(hInst, MAKEINTRESOURCE(IDD_ABOUTBOX), hWnd, About);
+                }
+            }
+            return 0;
+        }
+        break;
+    case WM_SIZE:
+        if (hWnd == g_mainWindow)
+        {
+            InvalidateRect(hWnd, nullptr, FALSE);
+        }
+        break;
+    case WM_CLOSE:
+        if (hWnd == g_mainWindow)
+        {
+            if (g_closeAnimationActive)
+            {
+                return 0;
+            }
+            if (g_animationWindow == nullptr || !CaptureMainWindowForClose(hWnd))
+            {
+                MessageBoxW(hWnd, L"无法捕获窗口画面，程序将直接关闭。",
+                    L"关闭动画不可用", MB_ICONWARNING | MB_OK);
+                DestroyWindow(hWnd);
+                return 0;
+            }
+
+            g_closeAnimationActive = true;
+            g_closeAnimationStart = GetTickCount64();
+            const unsigned int effectSeed = FragmentHash(static_cast<unsigned int>(
+                g_closeAnimationStart ^ GetCurrentProcessId() ^ GetCurrentThreadId()));
+            g_closeHarmonyParticles = (effectSeed & 1u) != 0;
+            KillTimer(g_animationWindow, kAnimationTimerId);
+            if (SetTimer(g_animationWindow, kAnimationTimerId, 33, nullptr) == 0)
+            {
+                g_closeAnimationActive = false;
+                delete g_closeSnapshot;
+                g_closeSnapshot = nullptr;
+                MessageBoxW(hWnd, L"无法启动关闭动画，程序将直接关闭。",
+                    L"关闭动画不可用", MB_ICONWARNING | MB_OK);
+                DestroyWindow(hWnd);
+                return 0;
+            }
+
+            const int snapshotWidth = static_cast<int>(g_closeSnapshot->GetWidth());
+            const int snapshotHeight = static_cast<int>(g_closeSnapshot->GetHeight());
+            int animationWidth = snapshotWidth;
+            MONITORINFO monitorInfo = {};
+            monitorInfo.cbSize = sizeof(monitorInfo);
+            const HMONITOR monitor = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST);
+            if (GetMonitorInfoW(monitor, &monitorInfo))
+            {
+                const int widthToMonitorEdge = monitorInfo.rcMonitor.right - g_closeOriginX;
+                if (widthToMonitorEdge > animationWidth)
+                {
+                    animationWidth = widthToMonitorEdge;
+                }
+            }
+            SetWindowPos(g_animationWindow, HWND_TOPMOST,
+                g_closeOriginX, g_closeOriginY, animationWidth, snapshotHeight,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            DestroyLayeredSurface();
+            UpdateLayeredAnimation(g_animationWindow);
+            ShowWindow(g_animationWindow, SW_SHOWNOACTIVATE);
+            ShowWindow(hWnd, SW_HIDE);
+            return 0;
+        }
+        break;
+    case WM_TIMER:
+        if (wParam == kAnimationTimerId && hWnd == g_animationWindow)
+        {
+            if (g_closeAnimationActive)
+            {
+                if (GetTickCount64() - g_closeAnimationStart >= kCloseAnimationDuration)
+                {
+                    KillTimer(hWnd, kAnimationTimerId);
+                    g_closeAnimationActive = false;
+                    if (g_mainWindow != nullptr)
+                    {
+                        DestroyWindow(g_mainWindow);
+                    }
+                    ShowWindow(hWnd, SW_HIDE);
+                    DestroyWindow(hWnd);
+                }
+                else
+                {
+                    InvalidateRect(hWnd, nullptr, FALSE);
+                }
+            }
+            else if (GetTickCount64() - g_animationStart
+                >= kFragmentDisplayDelay + kAnimationDuration + 500)
+            {
+                KillTimer(hWnd, kAnimationTimerId);
+                ShowWindow(hWnd, SW_HIDE);
+                if (g_mainWindow != nullptr)
+                {
+                    AnimateWindow(g_mainWindow, 360, AW_BLEND | AW_ACTIVATE);
+                    ShowWindow(g_mainWindow, SW_SHOW);
+                    InvalidateRect(g_mainWindow, nullptr, TRUE);
+                    UpdateWindow(g_mainWindow);
+                }
+            }
+            else
+            {
+                InvalidateRect(hWnd, nullptr, FALSE);
+            }
+        }
+        break;
+    case WM_COMMAND:
+        {
+            int wmId = LOWORD(wParam);
+            // 分析菜单选择:
+            switch (wmId)
+            {
+            case IDM_ABOUT:
+                DialogBox(hInst, MAKEINTRESOURCE(IDD_ABOUTBOX), hWnd, About);
+                break;
+            case IDM_EXIT:
+                SendMessageW(hWnd, WM_CLOSE, 0, 0);
+                break;
+            default:
+                return DefWindowProc(hWnd, message, wParam, lParam);
+            }
+        }
+        break;
+    case WM_PAINT:
+        {
+            PAINTSTRUCT ps;
+            BeginPaint(hWnd, &ps);
+            if (hWnd == g_animationWindow)
+            {
+                UpdateLayeredAnimation(hWnd);
+                EndPaint(hWnd, &ps);
+                break;
+            }
+
+            RECT clientRect;
+            GetClientRect(hWnd, &clientRect);
+            HDC bufferDc = CreateCompatibleDC(ps.hdc);
+            HBITMAP bufferBitmap = CreateCompatibleBitmap(ps.hdc,
+                clientRect.right, clientRect.bottom);
+            HGDIOBJ previousBitmap = bufferDc != nullptr && bufferBitmap != nullptr
+                ? SelectObject(bufferDc, bufferBitmap) : nullptr;
+            const bool useBuffer = bufferDc != nullptr && bufferBitmap != nullptr
+                && previousBitmap != nullptr && previousBitmap != HGDI_ERROR;
+            HDC paintDc = useBuffer ? bufferDc : ps.hdc;
+
+            HBRUSH backgroundBrush = CreateSolidBrush(RGB(245, 248, 255));
+            FillRect(paintDc, &clientRect, backgroundBrush);
+            DeleteObject(backgroundBrush);
+            Gdiplus::Graphics graphics(paintDc);
+            if (g_background != nullptr && g_background->GetLastStatus() == Gdiplus::Ok)
+            {
+                Gdiplus::Rect backgroundRect(0, 0, clientRect.right, clientRect.bottom);
+                graphics.DrawImage(g_background, backgroundRect);
+            }
+
+            DrawStudioContent(graphics, clientRect);
+            DrawCaptionButtons(graphics, hWnd, clientRect.right);
+            if (useBuffer)
+            {
+                graphics.Flush(Gdiplus::FlushIntentionSync);
+                BitBlt(ps.hdc, 0, 0, clientRect.right, clientRect.bottom,
+                    bufferDc, 0, 0, SRCCOPY);
+                SelectObject(bufferDc, previousBitmap);
+            }
+            if (bufferBitmap != nullptr)
+            {
+                DeleteObject(bufferBitmap);
+            }
+            if (bufferDc != nullptr)
+            {
+                DeleteDC(bufferDc);
+            }
+            EndPaint(hWnd, &ps);
+        }
+        break;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_DESTROY:
+        KillTimer(hWnd, kAnimationTimerId);
+        if (hWnd == g_animationWindow)
+        {
+            g_animationWindow = nullptr;
+            DestroyLayeredSurface();
+        }
+        if (hWnd == g_mainWindow)
+        {
+            delete g_closeSnapshot;
+            g_closeSnapshot = nullptr;
+            g_mainWindow = nullptr;
+            PostQuitMessage(0);
+        }
+        break;
+    default:
+        return DefWindowProc(hWnd, message, wParam, lParam);
+    }
+    return 0;
+}
+
+// “关于”框的消息处理程序。
+INT_PTR CALLBACK About(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    UNREFERENCED_PARAMETER(lParam);
+    switch (message)
+    {
+    case WM_INITDIALOG:
+        return (INT_PTR)TRUE;
+
+    case WM_COMMAND:
+        if (LOWORD(wParam) == IDOK || LOWORD(wParam) == IDCANCEL)
+        {
+            EndDialog(hDlg, LOWORD(wParam));
+            return (INT_PTR)TRUE;
+        }
+        break;
+    }
+    return (INT_PTR)FALSE;
+}
