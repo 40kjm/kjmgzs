@@ -2310,8 +2310,6 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             }
             if (g_animationWindow == nullptr || !CaptureMainWindowForClose(hWnd))
             {
-                MessageBoxW(hWnd, L"无法捕获窗口画面，程序将直接关闭。",
-                    L"关闭动画不可用", MB_ICONWARNING | MB_OK);
                 DestroyWindow(hWnd);
                 return 0;
             }
@@ -2347,8 +2345,6 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                 g_closeAnimationActive = false;
                 delete g_closeSnapshot;
                 g_closeSnapshot = nullptr;
-                MessageBoxW(hWnd, L"无法启动关闭动画，程序将直接关闭。",
-                    L"关闭动画不可用", MB_ICONWARNING | MB_OK);
                 DestroyWindow(hWnd);
                 return 0;
             }

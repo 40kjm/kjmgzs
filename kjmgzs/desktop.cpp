@@ -41,7 +41,6 @@ namespace kjmgzs
         constexpr int kTrafficStartX = 20;
         constexpr int kFrameBorder = 1;
         constexpr int kResizeGrip = 7;
-        constexpr int kCornerRadius = 16;
         constexpr int kWorkspaceMarginX = 22;
         constexpr int kWorkspaceTop = 18;
         constexpr int kDockClearance = 108;   // 主窗口底部 Dock 胶囊高度 + 留白
@@ -478,17 +477,6 @@ namespace kjmgzs
             return html;
         }
 
-        void BuildRoundRect(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& rect, float radius)
-        {
-            const float r = (std::min)(radius, (std::min)(rect.Width, rect.Height) / 2.0f);
-            path.Reset();
-            path.AddArc(rect.X, rect.Y, r * 2, r * 2, 180.0f, 90.0f);
-            path.AddArc(rect.X + rect.Width - r * 2, rect.Y, r * 2, r * 2, 270.0f, 90.0f);
-            path.AddArc(rect.X + rect.Width - r * 2, rect.Y + rect.Height - r * 2, r * 2, r * 2, 0.0f, 90.0f);
-            path.AddArc(rect.X, rect.Y + rect.Height - r * 2, r * 2, r * 2, 90.0f, 90.0f);
-            path.CloseFigure();
-        }
-
         Gdiplus::Color ParseAccent(const std::wstring& hex)
         {
             if (hex.size() != 7 || hex[0] != L'#') return Gdiplus::Color(255, 18, 232, 224);
@@ -556,18 +544,8 @@ namespace kjmgzs
             return RECT{ left, top, left + w, top + h };
         }
 
-        void UpdateChildRegion(WebWindow& win, const RECT& r)
-        {
-            const int w = (std::max)(1, static_cast<int>(r.right - r.left));
-            const int h = (std::max)(1, static_cast<int>(r.bottom - r.top));
-            HRGN region = CreateRoundRectRgn(0, 0, w + 1, h + 1,
-                kCornerRadius * 2, kCornerRadius * 2);
-            if (region != nullptr)
-            {
-                SetWindowRgn(win.hwnd, region, TRUE);
-            }
-        }
-
+        // WebView2 不支持 SetWindowRgn 裁剪的宿主窗口（会导致内容缺块/黑屏），
+        // 因此子窗口保持标准矩形，按 Windows 原生方式显示。
         void SetWebBounds(WebWindow& win)
         {
             if (!win.controller || win.hwnd == nullptr) return;
@@ -586,7 +564,6 @@ namespace kjmgzs
             SetWindowPos(win.hwnd, nullptr, r.left, r.top,
                 r.right - r.left, r.bottom - r.top,
                 SWP_NOZORDER | SWP_NOACTIVATE);
-            UpdateChildRegion(win, r);
             SetWebBounds(win);
         }
 
@@ -643,13 +620,24 @@ namespace kjmgzs
 
             Gdiplus::SolidBrush back(Gdiplus::Color(255, win.active ? 17 : 13,
                 win.active ? 21 : 16, win.active ? 30 : 22));
-            g.FillRectangle(&back, 0.0f, 0.0f,
-                static_cast<Gdiplus::REAL>(width), static_cast<Gdiplus::REAL>(kCaptionHeight));
+            // 只圆标题栏上沿，内容区保持矩形，避免 WebView2 圆角裁剪异常。
+            const float capR = 12.0f;
+            Gdiplus::GraphicsPath capPath;
+            capPath.AddArc(0.5f, 0.5f, capR * 2, capR * 2, 180.0f, 90.0f);
+            capPath.AddLine(capR, 0.5f, static_cast<float>(width) - capR, 0.5f);
+            capPath.AddArc(static_cast<float>(width) - capR * 2 - 0.5f, 0.5f,
+                capR * 2, capR * 2, 270.0f, 90.0f);
+            capPath.AddLine(static_cast<float>(width) - 0.5f, capR,
+                static_cast<float>(width) - 0.5f, static_cast<float>(kCaptionHeight));
+            capPath.AddLine(static_cast<float>(width) - 0.5f, static_cast<float>(kCaptionHeight),
+                0.5f, static_cast<float>(kCaptionHeight));
+            capPath.CloseFigure();
+            g.FillPath(&back, &capPath);
 
             Gdiplus::GraphicsPath framePath;
-            BuildRoundRect(framePath,
-                Gdiplus::RectF(0.5f, 0.5f, width - 1.0f, height - 1.0f),
-                static_cast<float>(kCornerRadius));
+            framePath.AddRectangle(Gdiplus::RectF(0.5f, 0.5f,
+                static_cast<Gdiplus::REAL>(width) - 1.0f,
+                static_cast<Gdiplus::REAL>(height) - 1.0f));
             Gdiplus::Pen framePen(Gdiplus::Color(win.active ? 72 : 36, 255, 255, 255), 1.0f);
             g.DrawPath(&framePen, &framePath);
 
@@ -889,6 +877,7 @@ namespace kjmgzs
                     else if (pressed == 1)
                     {
                         // 收起到 Dock，不产生系统任务栏窗口。
+                        KillTimer(hwnd, kAnimTimerId);
                         win->anim = WebWindow::AnimKind::Minimize;
                         win->animStart = GetTickCount64();
                         win->animFrom = win->rect;
@@ -910,11 +899,8 @@ namespace kjmgzs
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             case WM_SIZE:
-                UpdateChildRegion(*win, win->rect);
-                if (win->anim == WebWindow::AnimKind::None)
-                {
-                    SetWebBounds(*win);
-                }
+                // 动画每一帧都要同步 WebView2 边界，否则异步创建完成后会停在中间尺寸。
+                SetWebBounds(*win);
                 return 0;
             case WM_PAINT:
             {
@@ -963,24 +949,30 @@ namespace kjmgzs
                             ApplyChildRect(*win, ClampToWorkspace(win->animTo, ws));
                             win->visible = true;
                             win->minimized = false;
-                            if (win->controller) win->controller->put_IsVisible(TRUE);
+                            if (win->controller)
+                            {
+                                win->controller->put_IsVisible(TRUE);
+                            }
+                            SetWebBounds(*win);
                         }
-                        InvalidateRect(parent, nullptr, FALSE);
+                        if (win->hwnd != nullptr)
+                        {
+                            InvalidateRect(parent, nullptr, FALSE);
+                        }
                     }
                     return 0;
                 }
                 break;
             case WM_CLOSE:
-                if (win->anim == WebWindow::AnimKind::None)
-                {
-                    win->anim = WebWindow::AnimKind::Close;
-                    win->animStart = GetTickCount64();
-                    win->animFrom = win->rect;
-                    win->animTo = RECT{ win->anchor.x - 22, win->anchor.y - 22,
-                        win->anchor.x + 22, win->anchor.y + 22 };
-                    if (win->controller) win->controller->put_IsVisible(FALSE);
-                    SetTimer(hwnd, kAnimTimerId, kAnimFrameMs, nullptr);
-                }
+                // 打开/还原动画尚未结束时也要能立即关闭，避免红点点了没反应。
+                KillTimer(hwnd, kAnimTimerId);
+                win->anim = WebWindow::AnimKind::Close;
+                win->animStart = GetTickCount64();
+                win->animFrom = win->rect;
+                win->animTo = RECT{ win->anchor.x - 22, win->anchor.y - 22,
+                    win->anchor.x + 22, win->anchor.y + 22 };
+                if (win->controller) win->controller->put_IsVisible(FALSE);
+                SetTimer(hwnd, kAnimTimerId, kAnimFrameMs, nullptr);
                 return 0;
             case WM_DESTROY:
                 KillTimer(hwnd, kAnimTimerId);
@@ -1089,8 +1081,13 @@ namespace kjmgzs
             const RECT ws = WorkspaceRect(mainWindow);
             const int availW = ws.right - ws.left;
             const int availH = ws.bottom - ws.top;
-            int width = (std::min)(config.windowWidth, availW);
-            int height = (std::min)(config.windowHeight, availH);
+            // 上下左右都留出可拖拽余量，绝不把工作区占满导致拖不动。
+            constexpr int kMoveSlackX = 120;
+            constexpr int kMoveSlackY = 140;
+            const int capW = (std::max)(kMinChildW, availW - kMoveSlackX);
+            const int capH = (std::max)(kMinChildH, availH - kMoveSlackY);
+            int width = (std::min)(config.windowWidth, capW);
+            int height = (std::min)(config.windowHeight, capH);
             width = (std::max)(width, (std::min)(kMinChildW, availW));
             height = (std::max)(height, (std::min)(kMinChildH, availH));
             int left = ws.left + (availW - width) / 2;
@@ -1180,7 +1177,6 @@ namespace kjmgzs
             ++win.generation;
             const UINT64 generation = win.generation;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&win));
-            UpdateChildRegion(win, target);
             BringToFront(index);
 
             win.anim = WebWindow::AnimKind::Open;
@@ -1321,7 +1317,8 @@ namespace kjmgzs
 
         // WebView2 环境与回调要求 UI 线程处于 STA COM 中。
         const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        impl->comInitialized = SUCCEEDED(comHr) || comHr == RPC_E_CHANGED_MODE;
+        // RPC_E_CHANGED_MODE 表示 COM 已被别的模块以 MTA 初始化，不能由我们 CoUninitialize。
+        impl->comInitialized = SUCCEEDED(comHr);
 
         impl->ApplyConfig(impl->config);
         impl->initialized = true;
