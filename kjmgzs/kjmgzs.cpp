@@ -1,6 +1,10 @@
 ﻿// kjmgzs.cpp : 定义应用程序的入口点。
 //
 
+#ifndef _CRT_RAND_S
+#define _CRT_RAND_S
+#endif
+#include <cstdlib>
 #include "framework.h"
 #include "kjmgzs.h"
 
@@ -8,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <new>
@@ -67,6 +72,7 @@ namespace
     HWND g_animationWindow = nullptr;
     bool g_closeAnimationActive = false;
     bool g_closeHarmonyParticles = false;
+    int g_closeEffectMode = 0;   // 0 随机, 1 当前横扫粒子, 2 鸿蒙上浮粒子
     BYTE g_closeAnimationOpacity = 255;
     Gdiplus::Image* g_picture = nullptr;
     Gdiplus::Image* g_closeSnapshot = nullptr;
@@ -1510,6 +1516,13 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
 
     int argc = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    for (int index = 1; index < argc; ++index)
+    {
+        const std::wstring arg(argv[index]);
+        if (arg == L"--close-effect=dust") g_closeEffectMode = 1;
+        else if (arg == L"--close-effect=harmony") g_closeEffectMode = 2;
+        else if (arg == L"--close-effect=random") g_closeEffectMode = 0;
+    }
     const ServerConfig serverConfig = LoadServerConfig(argc, argv != nullptr ? argv : nullptr);
     if (argv != nullptr) LocalFree(argv);
 
@@ -1841,9 +1854,29 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 
             g_closeAnimationActive = true;
             g_closeAnimationStart = GetTickCount64();
-            const unsigned int effectSeed = FragmentHash(static_cast<unsigned int>(
-                g_closeAnimationStart ^ GetCurrentProcessId() ^ GetCurrentThreadId()));
-            g_closeHarmonyParticles = (effectSeed & 1u) != 0;
+            if (g_closeEffectMode == 1)
+            {
+                g_closeHarmonyParticles = false;
+            }
+            else if (g_closeEffectMode == 2)
+            {
+                g_closeHarmonyParticles = true;
+            }
+            else
+            {
+                // 使用系统 CSPRNG 取一位，避免 GetTickCount64/PID/TID 低位规律导致连抽同一特效
+                unsigned int randomBits = 0;
+                if (rand_s(&randomBits) == 0)
+                {
+                    g_closeHarmonyParticles = (randomBits & 1u) != 0;
+                }
+                else
+                {
+                    const unsigned int effectSeed = FragmentHash(static_cast<unsigned int>(
+                        g_closeAnimationStart ^ GetCurrentProcessId() ^ GetCurrentThreadId()));
+                    g_closeHarmonyParticles = (effectSeed & 1u) != 0;
+                }
+            }
             KillTimer(g_animationWindow, kAnimationTimerId);
             if (SetTimer(g_animationWindow, kAnimationTimerId, 33, nullptr) == 0)
             {
