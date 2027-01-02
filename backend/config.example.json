@@ -1,7 +1,7 @@
 {
   "appName": "科技喵工作室",
-  "version": "1.3.1",
-  "releaseNotes": "性能优化：缓存背景层与字体、复用双缓冲，显著降低界面卡顿",
+  "version": "1.3.2",
+  "releaseNotes": "修复关闭键与子窗口显示/缩放；最大化铺满主窗口；背景静态缓存与 DPI 适配",
   "updateAsset": "科技喵工作室-便携版-x64.zip",
   "password": "CHANGE_ME",
   "maxVerifyAttemptsPerMinute": 12,

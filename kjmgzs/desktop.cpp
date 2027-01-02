@@ -39,15 +39,20 @@ namespace kjmgzs
         constexpr int kTrafficRadius = 6;
         constexpr int kTrafficGap = 20;
         constexpr int kTrafficStartX = 20;
-        // 给 WebView2 四周留出 8px 父窗口边框，边缘拖拽热点才不会被网页子窗口吞掉。
-        constexpr int kFrameBorder = 8;
-        constexpr int kResizeGrip = 8;
+        // 给 WebView2 四周留出父窗口边框，边缘拖拽热点才不会被网页子窗口吞掉；
+        // 右下角加宽并绘制可见手柄，方便鼠标拖动缩放。
+        constexpr int kFrameBorder = 12;
+        constexpr int kFrameBorderRight = 20;
+        constexpr int kFrameBorderBottom = 22;
+        constexpr int kResizeGrip = 12;
+        constexpr int kResizeCorner = 24;
         constexpr int kWorkspaceMarginX = 22;
         constexpr int kWorkspaceTop = 18;
         constexpr int kDockClearance = 108;   // 主窗口底部 Dock 胶囊高度 + 留白
         constexpr int kMinChildW = 360;
         constexpr int kMinChildH = 240;
         constexpr UINT_PTR kAnimTimerId = 41;
+        constexpr UINT_PTR kBoundsRefreshTimerId = 42;
         constexpr int kAnimFrameMs = 24;
         constexpr ULONGLONG kOpenDuration = 260;
         constexpr ULONGLONG kRestoreDuration = 240;
@@ -616,6 +621,21 @@ namespace kjmgzs
             return RECT{ left, top, right, bottom };
         }
 
+        // 最大化时铺满整个主窗口客户区，而不是只占工作区。
+        RECT FullParentRect(HWND mainWindow)
+        {
+            RECT client{};
+            GetClientRect(mainWindow, &client);
+            return client;
+        }
+
+        bool IsFullParentRect(const RECT& r, HWND mainWindow)
+        {
+            const RECT client = FullParentRect(mainWindow);
+            return r.left == client.left && r.top == client.top
+                && r.right == client.right && r.bottom == client.bottom;
+        }
+
         RECT ClampToWorkspace(const RECT& r, const RECT& ws)
         {
             const int w = (std::max)(1, (std::min)(static_cast<int>(r.right - r.left),
@@ -636,8 +656,10 @@ namespace kjmgzs
             if (!win.controller || win.hwnd == nullptr) return;
             RECT client{};
             GetClientRect(win.hwnd, &client);
-            const int w = (std::max)(0, static_cast<int>(client.right) - kFrameBorder * 2);
-            const int h = (std::max)(0, static_cast<int>(client.bottom) - kCaptionHeight - kFrameBorder);
+            const int w = (std::max)(0, static_cast<int>(client.right)
+                - kFrameBorder - kFrameBorderRight);
+            const int h = (std::max)(0, static_cast<int>(client.bottom)
+                - kCaptionHeight - kFrameBorderBottom);
             const RECT bounds{ kFrameBorder, kCaptionHeight,
                 kFrameBorder + w, kCaptionHeight + h };
             win.controller->put_Bounds(bounds);
@@ -686,10 +708,15 @@ namespace kjmgzs
             {
                 return WebWindow::DragMode::Move;
             }
+            // 右下角手柄优先，命中范围最大，避免边线太细点不中。
+            if (pt.x >= w - kResizeCorner && pt.y >= h - kResizeCorner)
+            {
+                return WebWindow::DragMode::BottomRight;
+            }
             const bool left = pt.x >= 0 && pt.x <= kResizeGrip;
-            const bool right = pt.x >= w - kResizeGrip && pt.x < w;
+            const bool right = pt.x >= w - kFrameBorderRight && pt.x < w;
             const bool top = pt.y >= 0 && pt.y <= kResizeGrip;
-            const bool bottom = pt.y >= h - kResizeGrip && pt.y < h;
+            const bool bottom = pt.y >= h - kFrameBorderBottom && pt.y < h;
             if (left && top) return WebWindow::DragMode::TopLeft;
             if (right && top) return WebWindow::DragMode::TopRight;
             if (left && bottom) return WebWindow::DragMode::BottomLeft;
@@ -800,6 +827,15 @@ namespace kjmgzs
                         g.DrawLine(&pen, cx, cy - 3.0f, cx, cy + 3.0f);
                     }
                 }
+            }
+
+            // 右下角可见缩放手柄，提示该区域可拖拽调整窗口大小。
+            {
+                Gdiplus::Pen gripPen(Gdiplus::Color(win.active ? 165 : 95, 200, 215, 230), 1.2f);
+                const float wf = static_cast<float>(width);
+                const float hf = static_cast<float>(height);
+                g.DrawLine(&gripPen, wf - 17.0f, hf - 6.0f, wf - 6.0f, hf - 17.0f);
+                g.DrawLine(&gripPen, wf - 17.0f, hf - 12.0f, wf - 12.0f, hf - 17.0f);
             }
 
             Gdiplus::FontFamily family(L"Microsoft YaHei UI");
@@ -994,8 +1030,10 @@ namespace kjmgzs
                     {
                         win->restoreRect = win->rect;
                         win->maximized = true;
-                        ApplyChildRect(*win, ws);
+                        // 最大化铺满整个主窗口客户区（含主窗口标题栏与 Dock 区域）。
+                        ApplyChildRect(*win, FullParentRect(parent));
                     }
+                    SetTimer(hwnd, kBoundsRefreshTimerId, 80, nullptr);
                     InvalidateRect(parent, nullptr, FALSE);
                     return 0;
                 }
@@ -1029,8 +1067,10 @@ namespace kjmgzs
                     {
                         win->restoreRect = win->rect;
                         win->maximized = true;
-                        ApplyChildRect(*win, ws);
+                        // 最大化铺满整个主窗口客户区（含主窗口标题栏与 Dock 区域）。
+                        ApplyChildRect(*win, FullParentRect(parent));
                     }
+                    SetTimer(hwnd, kBoundsRefreshTimerId, 80, nullptr);
                 }
                 return 0;
             }
@@ -1057,6 +1097,12 @@ namespace kjmgzs
             case WM_ERASEBKGND:
                 return 1;
             case WM_TIMER:
+                if (wParam == kBoundsRefreshTimerId)
+                {
+                    KillTimer(hwnd, kBoundsRefreshTimerId);
+                    SetWebBounds(*win);
+                    return 0;
+                }
                 if (wParam == kAnimTimerId)
                 {
                     const ULONGLONG elapsed = GetTickCount64() - win->animStart;
@@ -1070,8 +1116,10 @@ namespace kjmgzs
                         kind == WebWindow::AnimKind::Restore)
                         ? EaseOutBack(raw) : EaseOutCubic(raw);
                     const RECT ws = WorkspaceRect(parent);
+                    const bool fullTarget = IsFullParentRect(win->animTo, parent);
+                    const RECT clampRect = fullTarget ? FullParentRect(parent) : ws;
                     const RECT target = ClampToWorkspace(
-                        LerpRect(win->animFrom, win->animTo, eased), ws);
+                        LerpRect(win->animFrom, win->animTo, eased), clampRect);
                     ApplyChildRect(*win, target);
                     if (raw >= 1.0)
                     {
@@ -1085,7 +1133,8 @@ namespace kjmgzs
                         }
                         else
                         {
-                            ApplyChildRect(*win, ClampToWorkspace(win->animTo, ws));
+                            ApplyChildRect(*win, fullTarget
+                                ? win->animTo : ClampToWorkspace(win->animTo, ws));
                             win->visible = true;
                             win->minimized = false;
                             if (win->controller)
@@ -1093,6 +1142,8 @@ namespace kjmgzs
                                 win->controller->put_IsVisible(TRUE);
                             }
                             SetWebBounds(*win);
+                            // 异步 resize 可能滞后一帧，延时再同步一次避免内容缺块。
+                            SetTimer(hwnd, kBoundsRefreshTimerId, 80, nullptr);
                         }
                         if (win->hwnd != nullptr)
                         {
@@ -1111,6 +1162,7 @@ namespace kjmgzs
                 return 0;
             case WM_DESTROY:
                 KillTimer(hwnd, kAnimTimerId);
+                KillTimer(hwnd, kBoundsRefreshTimerId);
                 if (win->newWindowToken.value != 0 && win->webview)
                 {
                     win->webview->remove_NewWindowRequested(win->newWindowToken);
@@ -1381,6 +1433,7 @@ namespace kjmgzs
                     {
                         controller->put_IsVisible(TRUE);
                     }
+                    SetTimer(hwnd, kBoundsRefreshTimerId, 120, nullptr);
                 });
             const HRESULT hr = environment->CreateCoreWebView2Controller(hwnd, handler);
             handler->Release();
@@ -1456,7 +1509,8 @@ namespace kjmgzs
             for (auto& win : windows)
             {
                 if (win->hwnd == nullptr || win->anim != WebWindow::AnimKind::None) continue;
-                const RECT target = win->maximized ? ws : ClampToWorkspace(win->rect, ws);
+                const RECT target = win->maximized
+                    ? FullParentRect(mainWindow) : ClampToWorkspace(win->rect, ws);
                 ApplyChildRect(*win, target);
             }
         }

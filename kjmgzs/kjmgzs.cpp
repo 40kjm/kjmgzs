@@ -54,7 +54,7 @@ namespace
     // 默认不内置线上部署地址或分享码；通过 --server= / KJMGZS_SERVER / exe 同目录 server.txt 配置。
     constexpr wchar_t kDefaultServerUrl[] = L"";
     constexpr wchar_t kDefaultShareCode[] = L"";
-    constexpr wchar_t kAppVersion[] = L"1.3.1";
+    constexpr wchar_t kAppVersion[] = L"1.3.2";
     constexpr DWORD kHttpTimeoutMs = 12000;
     constexpr DWORD kUpdateHttpTimeoutMs = 60000;
     constexpr DWORD kUpdateStartDelayMs = 5000;
@@ -1241,6 +1241,29 @@ namespace
         return geom;
     }
 
+    // 高频悬停/动画只刷局部矩形，避免整屏 BitBlt 与 GDI+ 重绘。
+    void InvalidateDockRegion(HWND hWnd)
+    {
+        RECT client{};
+        if (!GetClientRect(hWnd, &client)) return;
+        const DockGeometry dock = GetDockGeometry(client);
+        RECT r = dock.capsule;
+        r.top -= 48;    // 悬停标签区域
+        r.left -= 16;
+        r.right += 16;
+        r.bottom += 12;
+        InvalidateRect(hWnd, &r, FALSE);
+    }
+
+    void InvalidateCaptionButtonsRegion(HWND hWnd)
+    {
+        RECT client{};
+        if (!GetClientRect(hWnd, &client)) return;
+        const RECT r{ (std::max)(0, static_cast<int>(client.right) - 260),
+            0, client.right, kCaptionHeight };
+        InvalidateRect(hWnd, &r, FALSE);
+    }
+
     int HitTestDock(const POINT& point, const RECT& clientRect)
     {
         const DockGeometry geom = GetDockGeometry(clientRect);
@@ -1420,7 +1443,7 @@ namespace
         Gdiplus::SolidBrush bodyBrush(Gdiplus::Color(220, 168, 178, 194));
         const wchar_t* lines[] =
         {
-            L"版本 1.3.1  ·  WebView2 内嵌工作台",
+            L"版本 1.3.2  ·  WebView2 内嵌工作台",
             L"所有网页窗口均为当前主窗口的子窗口，拖拽与缩放不会越界。",
             L"Dock 与关于面板全部自绘，不使用系统菜单栏。",
             L"网页清单与内容由后端下发，可在 exe 同目录 windows.json 覆盖。"
@@ -1522,8 +1545,9 @@ namespace
         const int height = clientRect.bottom - kCaptionHeight;
         if (width <= 0 || height <= 0) return;
 
-        const float breath = 0.82f + 0.18f * static_cast<float>(
-            std::sin(static_cast<double>(now) / 1900.0));
+        // 静态背景：呼吸光取中间亮度，避免常驻定时器每帧重算全屏渐变。
+        UNREFERENCED_PARAMETER(now);
+        const float breath = 0.91f;
         const float contentTop = static_cast<float>(kCaptionHeight);
 
         // 深黑底 + 呼吸青光 + 一抹暖金（Gandi 视觉语言）
@@ -1567,8 +1591,7 @@ namespace
         static const std::vector<BackdropStar> stars = BuildBackdropStars();
         for (const BackdropStar& star : stars)
         {
-            const double twinkle = 0.45 + 0.55 * std::sin(
-                static_cast<double>(now) / 1100.0 + star.phase);
+            const double twinkle = 0.72;
             const BYTE alpha = static_cast<BYTE>((std::max)(20.0, 165.0 * twinkle));
             Gdiplus::SolidBrush dot(Gdiplus::Color(alpha, 205, 245, 255));
             graphics.FillEllipse(&dot, star.nx * width - star.radius,
@@ -1632,13 +1655,12 @@ namespace
         graphics.FillRectangle(&baseBrush, 0.0f, 0.0f,
             static_cast<Gdiplus::REAL>(width), static_cast<Gdiplus::REAL>(height));
 
-        // 呼吸光、网格、96 星点、中央标题只在尺寸变化或每 500ms 重算一次，
-        // Dock 悬停与面板交互帧仅做一次贴图，避免持续占满 CPU 抢 WebView2 资源。
+        // 背景层（渐变光、网格、星点、中央标题）只在首次或窗口尺寸变化时重算一次，
+        // 常态与主窗口交互帧仅做一次贴图，彻底释放 CPU 给 WebView2。
         const ULONGLONG now = GetTickCount64();
         const bool needRebuild = !g_backdropCache
             || g_backdropCache->GetLastStatus() != Gdiplus::Ok
-            || g_backdropCacheWidth != width || g_backdropCacheHeight != height
-            || now - g_backdropCacheTime >= 500;
+            || g_backdropCacheWidth != width || g_backdropCacheHeight != height;
         if (needRebuild)
         {
             g_backdropCache.reset(new Gdiplus::Bitmap(width, height, PixelFormat32bppARGB));
@@ -2417,6 +2439,21 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
     UNREFERENCED_PARAMETER(hPrevInstance);
     UNREFERENCED_PARAMETER(lpCmdLine);
 
+    // WebView2 用 RAW_PIXELS 边界；进程若不声明 DPI 感知，Windows 缩放屏上会出现内容错位/裁切。
+    HMODULE user32Module = GetModuleHandleW(L"user32.dll");
+    using SetDpiContextFn = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
+    const auto setDpiContext = user32Module != nullptr
+        ? reinterpret_cast<SetDpiContextFn>(
+            GetProcAddress(user32Module, "SetProcessDpiAwarenessContext")) : nullptr;
+    if (setDpiContext != nullptr)
+    {
+        setDpiContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    else
+    {
+        SetProcessDPIAware();
+    }
+
     Gdiplus::GdiplusStartupInput gdiplusStartupInput;
     ULONG_PTR gdiplusToken = 0;
     Gdiplus::GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, nullptr);
@@ -2614,7 +2651,7 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow)
    UpdateWindow(g_animationWindow);
 
     kjmgzs::DesktopHost::Instance().Initialize(hInstance, g_mainWindow);
-   SetTimer(g_mainWindow, kBackdropTimerId, 500, nullptr);
+   // 背景静态缓存，不再启动常驻背景重绘定时器
    // 启动 5 秒后首次检查，之后每 30 分钟检查一次
    g_updateLastCheck = GetTickCount64() - (kUpdateCheckIntervalMs - kUpdateStartDelayMs);
    SetTimer(g_mainWindow, kUpdateTimerId, 60000, nullptr);
@@ -2673,7 +2710,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             if (hoverButton != g_hoverCaptionButton)
             {
                 g_hoverCaptionButton = hoverButton;
-                InvalidateRect(hWnd, nullptr, FALSE);
+                InvalidateCaptionButtonsRegion(hWnd);
             }
             const int hoverDock = HitTestDock(point, clientRect);
             if (hoverDock != g_hoverDock)
@@ -2681,7 +2718,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                 g_hoverDock = hoverDock;
                 g_dockHoverStart = GetTickCount64();
                 g_dockAnimating = true;
-                SetTimer(hWnd, kDockTimerId, 16, nullptr);
+                SetTimer(hWnd, kDockTimerId, 24, nullptr);
+                InvalidateDockRegion(hWnd);
             }
             const RECT aboutClose = GetAboutCloseRect(clientRect);
             const bool hoverAboutClose = g_aboutVisible &&
@@ -2849,9 +2887,29 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             const int button = HitTestCaptionButton(point.x, point.y, clientRect.right);
             if (button >= 0)
             {
-                g_pressedCaptionButton = button;
-                SetCapture(hWnd);
-                InvalidateRect(hWnd, nullptr, FALSE);
+                // 按下即执行，不依赖鼠标捕获 + 抬起 + WM_SYSCOMMAND 的间接链路；
+                // 无 WS_SYSMENU 的自绘窗口上 SC_CLOSE 可能被系统吞掉，直接投递 WM_CLOSE。
+                if (button == 0)
+                {
+                    SendMessageW(hWnd, WM_CLOSE, 0, 0);
+                }
+                else if (button == 1)
+                {
+                    ShowWindow(hWnd, IsZoomed(hWnd) ? SW_RESTORE : SW_MAXIMIZE);
+                }
+                else if (button == 2)
+                {
+                    ShowWindow(hWnd, SW_MINIMIZE);
+                }
+                else
+                {
+                    g_aboutVisible = !g_aboutVisible;
+                    g_sessionVisible = false;
+                    g_hoverAboutClose = false;
+                    g_hoverAboutUpdate = false;
+                    g_hoverAboutSession = false;
+                    InvalidateRect(hWnd, nullptr, FALSE);
+                }
                 return 0;
             }
             const int dockItem = HitTestDock(point, clientRect);
@@ -2918,39 +2976,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         }
         if (hWnd == g_mainWindow && g_pressedCaptionButton >= 0)
         {
-            POINT point = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
-            RECT clientRect;
-            GetClientRect(hWnd, &clientRect);
-            const int pressedButton = g_pressedCaptionButton;
-            const bool activate = HitTestCaptionButton(point.x, point.y, clientRect.right) == pressedButton;
             g_pressedCaptionButton = -1;
-            ReleaseCapture();
-            InvalidateRect(hWnd, nullptr, FALSE);
-            if (activate)
-            {
-                if (pressedButton == 0)
-                {
-                    SendMessageW(hWnd, WM_SYSCOMMAND, SC_CLOSE, 0);
-                }
-                else if (pressedButton == 1)
-                {
-                    ShowWindow(hWnd, IsZoomed(hWnd) ? SW_RESTORE : SW_MAXIMIZE);
-                }
-                else if (pressedButton == 2)
-                {
-                    ShowWindow(hWnd, SW_MINIMIZE);
-                }
-                else
-                {
-                    g_aboutVisible = !g_aboutVisible;
-                    g_sessionVisible = false;
-                    g_hoverAboutClose = false;
-                    g_hoverAboutUpdate = false;
-                    g_hoverAboutSession = false;
-                    InvalidateRect(hWnd, nullptr, FALSE);
-                }
-            }
-            return 0;
+            if (GetCapture() == hWnd) ReleaseCapture();
         }
         break;
     case WM_SIZE:
@@ -3069,17 +3096,12 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             {
                 g_dockHoverProgress = (std::max)(target, g_dockHoverProgress - step);
             }
-            InvalidateRect(hWnd, nullptr, FALSE);
+            InvalidateDockRegion(hWnd);
             if (g_dockHoverProgress == target)
             {
                 KillTimer(hWnd, kDockTimerId);
                 g_dockAnimating = false;
             }
-            return 0;
-        }
-        if (hWnd == g_mainWindow && wParam == kBackdropTimerId)
-        {
-            InvalidateRect(hWnd, nullptr, FALSE);
             return 0;
         }
         if (hWnd == g_mainWindow && wParam == kUpdateTimerId)
