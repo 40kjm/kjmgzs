@@ -48,7 +48,7 @@ namespace kjmgzs
         constexpr int kMinChildW = 360;
         constexpr int kMinChildH = 240;
         constexpr UINT_PTR kAnimTimerId = 41;
-        constexpr int kAnimFrameMs = 16;
+        constexpr int kAnimFrameMs = 24;
         constexpr ULONGLONG kOpenDuration = 260;
         constexpr ULONGLONG kRestoreDuration = 240;
 

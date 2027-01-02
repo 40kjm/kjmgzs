@@ -17,6 +17,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <sstream>
@@ -52,7 +54,7 @@ namespace
     // 默认不内置线上部署地址或分享码；通过 --server= / KJMGZS_SERVER / exe 同目录 server.txt 配置。
     constexpr wchar_t kDefaultServerUrl[] = L"";
     constexpr wchar_t kDefaultShareCode[] = L"";
-    constexpr wchar_t kAppVersion[] = L"1.3.0";
+    constexpr wchar_t kAppVersion[] = L"1.3.1";
     constexpr DWORD kHttpTimeoutMs = 12000;
     constexpr DWORD kUpdateHttpTimeoutMs = 60000;
     constexpr DWORD kUpdateStartDelayMs = 5000;
@@ -124,6 +126,17 @@ namespace
     void* g_layeredPixels = nullptr;
     int g_layeredWidth = 0;
     int g_layeredHeight = 0;
+
+    // 主窗口双缓冲与背景层缓存：避免每次重绘重新分配全屏位图、重算全屏渐变/网格/星点。
+    HDC g_mainBufferDc = nullptr;
+    HBITMAP g_mainBufferBitmap = nullptr;
+    HGDIOBJ g_previousMainBitmap = nullptr;
+    int g_mainBufferWidth = 0;
+    int g_mainBufferHeight = 0;
+    std::unique_ptr<Gdiplus::Bitmap> g_backdropCache;
+    ULONGLONG g_backdropCacheTime = 0;
+    int g_backdropCacheWidth = 0;
+    int g_backdropCacheHeight = 0;
 
     struct ServerConfig
     {
@@ -972,16 +985,45 @@ namespace
         path.CloseFigure();
     }
 
-    Gdiplus::Font MakeFont(float size, Gdiplus::FontStyle style,
+    const Gdiplus::Font&  MakeFont(float size, Gdiplus::FontStyle style,
         const wchar_t* preferred, const wchar_t* fallback)
     {
+        // GDI+ 字体创建开销很高，主窗口每秒重绘多次时不能逐帧构造。
+        // 动态尺寸（Dock 悬停缩放）量化到 0.5px，缓存上限防止无限增长。
+        const float quantizedSize = static_cast<float>(static_cast<int>(size * 2.0f + 0.5f)) / 2.0f;
+        struct FontKey
+        {
+            int sizeHalf;
+            int style;
+            std::wstring preferred;
+            std::wstring fallback;
+            bool operator<(const FontKey& other) const
+            {
+                if (sizeHalf != other.sizeHalf) return sizeHalf < other.sizeHalf;
+                if (style != other.style) return style < other.style;
+                if (preferred != other.preferred) return preferred < other.preferred;
+                return fallback < other.fallback;
+            }
+        };
+        static std::map<FontKey, std::unique_ptr<Gdiplus::Font>> cache;
+        if (cache.size() > 96) cache.clear();
+        const FontKey key{ static_cast<int>(quantizedSize * 2.0f),
+            static_cast<int>(style), preferred, fallback };
+        auto it = cache.find(key);
+        if (it != cache.end()) return *it->second;
+
+        std::unique_ptr<Gdiplus::Font> font;
         Gdiplus::FontFamily family(preferred);
         if (family.GetLastStatus() == Gdiplus::Ok && family.IsAvailable())
         {
-            return Gdiplus::Font(&family, size, style, Gdiplus::UnitPixel);
+            font.reset(new Gdiplus::Font(&family, quantizedSize, style, Gdiplus::UnitPixel));
         }
-        Gdiplus::FontFamily spare(fallback);
-        return Gdiplus::Font(&spare, size, style, Gdiplus::UnitPixel);
+        else
+        {
+            Gdiplus::FontFamily spare(fallback);
+            font.reset(new Gdiplus::Font(&spare, quantizedSize, style, Gdiplus::UnitPixel));
+        }
+        return *cache.emplace(key, std::move(font)).first->second;
     }
 
     RECT GetCaptionButtonRect(int button, int clientWidth)
@@ -1041,7 +1083,7 @@ namespace
         graphics.FillEllipse(&sparkDot, 18.0f, 17.0f, 5.0f, 4.0f);
         graphics.FillEllipse(&sparkDot, 28.0f, 23.0f, 5.0f, 4.0f);
 
-        Gdiplus::Font titleFont = MakeFont(17.0f, Gdiplus::FontStyleBold,
+        const Gdiplus::Font& titleFont = MakeFont(17.0f, Gdiplus::FontStyleBold,
             L"Microsoft YaHei UI", L"SimHei");
         Gdiplus::SolidBrush titleBrush(Gdiplus::Color(255, 230, 234, 240));
         Gdiplus::StringFormat titleFormat;
@@ -1104,7 +1146,7 @@ namespace
             }
             else
             {
-                Gdiplus::Font aboutFont = MakeFont(15.0f, Gdiplus::FontStyleBold,
+                const Gdiplus::Font& aboutFont = MakeFont(15.0f, Gdiplus::FontStyleBold,
                     L"Segoe UI", L"Arial");
                 Gdiplus::SolidBrush aboutBrush(iconColor);
                 Gdiplus::StringFormat aboutFormat;
@@ -1308,7 +1350,7 @@ namespace
         Gdiplus::Pen pen(danger
             ? Gdiplus::Color(150, 240, 130, 120) : Gdiplus::Color(130, 130, 220, 240), 1.0f);
         graphics.DrawPath(&pen, &path);
-        Gdiplus::Font font = MakeFont(12.5f, Gdiplus::FontStyleRegular,
+        const Gdiplus::Font& font = MakeFont(12.5f, Gdiplus::FontStyleRegular,
             L"Microsoft YaHei UI", L"Segoe UI");
         Gdiplus::SolidBrush brush(Gdiplus::Color(255, 235, 244, 250));
         Gdiplus::StringFormat format;
@@ -1366,19 +1408,19 @@ namespace
         Gdiplus::StringFormat leftFormat;
         leftFormat.SetAlignment(Gdiplus::StringAlignmentNear);
         leftFormat.SetLineAlignment(Gdiplus::StringAlignmentNear);
-        Gdiplus::Font titleFont = MakeFont(24.0f, Gdiplus::FontStyleBold,
+        const Gdiplus::Font& titleFont = MakeFont(24.0f, Gdiplus::FontStyleBold,
             L"Microsoft YaHei UI", L"SimHei");
         Gdiplus::SolidBrush titleBrush(Gdiplus::Color(255, 238, 240, 245));
         graphics.DrawString(L"关于科技喵工作室", -1, &titleFont,
             Gdiplus::RectF(panel.X + 28.0f, panel.Y + 24.0f, panel.Width - 100.0f, 42.0f),
             &leftFormat, &titleBrush);
 
-        Gdiplus::Font bodyFont = MakeFont(13.5f, Gdiplus::FontStyleRegular,
+        const Gdiplus::Font& bodyFont = MakeFont(13.5f, Gdiplus::FontStyleRegular,
             L"Microsoft YaHei UI", L"Segoe UI");
         Gdiplus::SolidBrush bodyBrush(Gdiplus::Color(220, 168, 178, 194));
         const wchar_t* lines[] =
         {
-            L"版本 1.3.0  ·  WebView2 内嵌工作台",
+            L"版本 1.3.1  ·  WebView2 内嵌工作台",
             L"所有网页窗口均为当前主窗口的子窗口，拖拽与缩放不会越界。",
             L"Dock 与关于面板全部自绘，不使用系统菜单栏。",
             L"网页清单与内容由后端下发，可在 exe 同目录 windows.json 覆盖。"
@@ -1398,7 +1440,7 @@ namespace
             L"登录态管理", g_hoverAboutSession);
 
         const std::wstring statusText = GetUpdateStatusText();
-        Gdiplus::Font statusFont = MakeFont(12.0f, Gdiplus::FontStyleRegular,
+        const Gdiplus::Font& statusFont = MakeFont(12.0f, Gdiplus::FontStyleRegular,
             L"Microsoft YaHei UI", L"Segoe UI");
         Gdiplus::SolidBrush statusBrush(g_updateDotVisible
             ? Gdiplus::Color(235, 90, 232, 224) : Gdiplus::Color(200, 168, 178, 194));
@@ -1421,14 +1463,14 @@ namespace
         Gdiplus::StringFormat leftFormat;
         leftFormat.SetAlignment(Gdiplus::StringAlignmentNear);
         leftFormat.SetLineAlignment(Gdiplus::StringAlignmentNear);
-        Gdiplus::Font titleFont = MakeFont(24.0f, Gdiplus::FontStyleBold,
+        const Gdiplus::Font& titleFont = MakeFont(24.0f, Gdiplus::FontStyleBold,
             L"Microsoft YaHei UI", L"SimHei");
         Gdiplus::SolidBrush titleBrush(Gdiplus::Color(255, 238, 240, 245));
         graphics.DrawString(L"登录态管理", -1, &titleFont,
             Gdiplus::RectF(panel.X + 28.0f, panel.Y + 24.0f, panel.Width - 100.0f, 42.0f),
             &leftFormat, &titleBrush);
 
-        Gdiplus::Font bodyFont = MakeFont(13.0f, Gdiplus::FontStyleRegular,
+        const Gdiplus::Font& bodyFont = MakeFont(13.0f, Gdiplus::FontStyleRegular,
             L"Microsoft YaHei UI", L"Segoe UI");
         Gdiplus::SolidBrush bodyBrush(Gdiplus::Color(215, 168, 178, 194));
         graphics.DrawString(L"登录态保存在本机 WebView2 配置中，不上传后端。", -1, &bodyFont,
@@ -1450,7 +1492,7 @@ namespace
         DrawPanelButton(graphics, GetSessionDoneRect(clientRect),
             L"关闭", g_hoverSessionDone);
 
-        Gdiplus::Font statusFont = MakeFont(12.0f, Gdiplus::FontStyleRegular,
+        const Gdiplus::Font& statusFont = MakeFont(12.0f, Gdiplus::FontStyleRegular,
             L"Microsoft YaHei UI", L"Segoe UI");
         Gdiplus::SolidBrush statusBrush(Gdiplus::Color(200, 168, 178, 194));
         graphics.DrawString(g_sessionStatus.c_str(), -1, &statusFont,
@@ -1472,7 +1514,7 @@ namespace
         graphics.FillEllipse(&brush, x, y, w, h);
     }
 
-    void DrawStudioContent(Gdiplus::Graphics& graphics, const RECT& clientRect)
+    void DrawBackdropLayer(Gdiplus::Graphics& graphics, const RECT& clientRect, ULONGLONG now)
     {
         graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
@@ -1480,7 +1522,6 @@ namespace
         const int height = clientRect.bottom - kCaptionHeight;
         if (width <= 0 || height <= 0) return;
 
-        const ULONGLONG now = GetTickCount64();
         const float breath = 0.82f + 0.18f * static_cast<float>(
             std::sin(static_cast<double>(now) / 1900.0));
         const float contentTop = static_cast<float>(kCaptionHeight);
@@ -1550,7 +1591,7 @@ namespace
         graphics.DrawPath(&pillPen, &pillPath);
         Gdiplus::SolidBrush liveDot(Gdiplus::Color(255, 18, 232, 224));
         graphics.FillEllipse(&liveDot, pillRect.X + 16.0f, pillRect.Y + 11.5f, 7.0f, 7.0f);
-        Gdiplus::Font pillFont = MakeFont(12.0f, Gdiplus::FontStyleRegular,
+        const Gdiplus::Font& pillFont = MakeFont(12.0f, Gdiplus::FontStyleRegular,
             L"Microsoft YaHei UI", L"Segoe UI");
         Gdiplus::SolidBrush pillText(Gdiplus::Color(220, 200, 205, 214));
         Gdiplus::StringFormat pillFormat;
@@ -1560,7 +1601,7 @@ namespace
             Gdiplus::RectF(pillRect.X + 20.0f, pillRect.Y, pillRect.Width - 24.0f, pillRect.Height),
             &pillFormat, &pillText);
 
-        Gdiplus::Font titleFont = MakeFont(54.0f, Gdiplus::FontStyleBold,
+        const Gdiplus::Font& titleFont = MakeFont(54.0f, Gdiplus::FontStyleBold,
             L"Microsoft YaHei UI", L"SimHei");
         Gdiplus::RectF titleRect(0.0f, centerY - 60.0f,
             static_cast<Gdiplus::REAL>(width), 78.0f);
@@ -1571,12 +1612,53 @@ namespace
         Gdiplus::SolidBrush titleBrush(Gdiplus::Color(255, 238, 240, 245));
         graphics.DrawString(L"科技喵工作室", 6, &titleFont, titleRect, &centerFormat, &titleBrush);
 
-        Gdiplus::Font subFont = MakeFont(15.0f, Gdiplus::FontStyleRegular,
+        const Gdiplus::Font& subFont = MakeFont(15.0f, Gdiplus::FontStyleRegular,
             L"Microsoft YaHei UI", L"Segoe UI");
         Gdiplus::SolidBrush subBrush(Gdiplus::Color(170, 149, 156, 171));
         graphics.DrawString(L"点击下方图标打开内嵌网页窗口 · 窗口限定在主窗口内，可拖拽、缩放、层叠", -1,
             &subFont, Gdiplus::RectF(0.0f, centerY + 26.0f,
                 static_cast<Gdiplus::REAL>(width), 32.0f), &centerFormat, &subBrush);
+    }
+
+    void DrawStudioContent(Gdiplus::Graphics& graphics, const RECT& clientRect)
+    {
+        graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+        const int width = clientRect.right;
+        const int height = clientRect.bottom;
+        if (width <= 0 || height <= 0) return;
+
+        Gdiplus::SolidBrush baseBrush(Gdiplus::Color(255, 7, 8, 11));
+        graphics.FillRectangle(&baseBrush, 0.0f, 0.0f,
+            static_cast<Gdiplus::REAL>(width), static_cast<Gdiplus::REAL>(height));
+
+        // 呼吸光、网格、96 星点、中央标题只在尺寸变化或每 500ms 重算一次，
+        // Dock 悬停与面板交互帧仅做一次贴图，避免持续占满 CPU 抢 WebView2 资源。
+        const ULONGLONG now = GetTickCount64();
+        const bool needRebuild = !g_backdropCache
+            || g_backdropCache->GetLastStatus() != Gdiplus::Ok
+            || g_backdropCacheWidth != width || g_backdropCacheHeight != height
+            || now - g_backdropCacheTime >= 500;
+        if (needRebuild)
+        {
+            g_backdropCache.reset(new Gdiplus::Bitmap(width, height, PixelFormat32bppARGB));
+            if (g_backdropCache->GetLastStatus() == Gdiplus::Ok)
+            {
+                Gdiplus::Graphics cacheGraphics(g_backdropCache.get());
+                DrawBackdropLayer(cacheGraphics, clientRect, now);
+                g_backdropCacheWidth = width;
+                g_backdropCacheHeight = height;
+                g_backdropCacheTime = now;
+            }
+        }
+        if (g_backdropCache && g_backdropCache->GetLastStatus() == Gdiplus::Ok)
+        {
+            graphics.DrawImage(g_backdropCache.get(), 0, 0);
+        }
+        else
+        {
+            DrawBackdropLayer(graphics, clientRect, now);
+        }
 
         if (g_aboutVisible)
         {
@@ -1586,6 +1668,10 @@ namespace
         {
             DrawSessionPanel(graphics, clientRect);
         }
+
+        Gdiplus::StringFormat centerFormat;
+        centerFormat.SetAlignment(Gdiplus::StringAlignmentCenter);
+        centerFormat.SetLineAlignment(Gdiplus::StringAlignmentCenter);
 
         // 底部 Dock
         const DockGeometry dock = GetDockGeometry(clientRect);
@@ -1655,7 +1741,7 @@ namespace
             {
                 Gdiplus::LinearGradientBrush iconBrush(iconRect, accent, dark, 45.0f);
                 graphics.FillPath(&iconBrush, &iconPath);
-                Gdiplus::Font glyphFont = MakeFont(22.0f * scale, Gdiplus::FontStyleBold,
+                const Gdiplus::Font& glyphFont = MakeFont(22.0f * scale, Gdiplus::FontStyleBold,
                     L"Microsoft YaHei UI", L"Segoe UI");
                 Gdiplus::SolidBrush glyphBrush(Gdiplus::Color(255, 255, 255, 255));
                 graphics.DrawString(i < pageCount ? items[i].glyph.c_str() : L"i",
@@ -1678,7 +1764,7 @@ namespace
             {
                 const std::wstring label = (i < pageCount)
                     ? items[i].title : L"关于科技喵工作室";
-                Gdiplus::Font labelFont = MakeFont(12.0f, Gdiplus::FontStyleRegular,
+                const Gdiplus::Font& labelFont = MakeFont(12.0f, Gdiplus::FontStyleRegular,
                     L"Microsoft YaHei UI", L"Segoe UI");
                 Gdiplus::RectF labelRect(cx - 72.0f, dockRect.Y - 38.0f - lift, 144.0f, 26.0f);
                 Gdiplus::GraphicsPath labelPath;
@@ -1774,8 +1860,14 @@ namespace
         Gdiplus::FontFamily fontFamily(L"华文行楷");
         const bool hasCalligraphy = fontFamily.GetLastStatus() == Gdiplus::Ok
             && fontFamily.IsAvailable();
-        Gdiplus::Font font = hasCalligraphy
-            ? Gdiplus::Font(&fontFamily, 42.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel)
+        std::unique_ptr<Gdiplus::Font> calligraphyFont;
+        if (hasCalligraphy)
+        {
+            calligraphyFont.reset(new Gdiplus::Font(&fontFamily, 42.0f,
+                Gdiplus::FontStyleRegular, Gdiplus::UnitPixel));
+        }
+        const Gdiplus::Font&  font = calligraphyFont
+            ? *calligraphyFont
             : MakeFont(36.0f, Gdiplus::FontStyleBold, L"Microsoft YaHei UI", L"SimHei");
         Gdiplus::StringFormat format;
         format.SetAlignment(Gdiplus::StringAlignmentCenter);
@@ -2522,7 +2614,7 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow)
    UpdateWindow(g_animationWindow);
 
     kjmgzs::DesktopHost::Instance().Initialize(hInstance, g_mainWindow);
-   SetTimer(g_mainWindow, kBackdropTimerId, 120, nullptr);
+   SetTimer(g_mainWindow, kBackdropTimerId, 500, nullptr);
    // 启动 5 秒后首次检查，之后每 30 分钟检查一次
    g_updateLastCheck = GetTickCount64() - (kUpdateCheckIntervalMs - kUpdateStartDelayMs);
    SetTimer(g_mainWindow, kUpdateTimerId, 60000, nullptr);
@@ -3073,32 +3165,53 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 
             RECT clientRect;
             GetClientRect(hWnd, &clientRect);
-            HDC bufferDc = CreateCompatibleDC(ps.hdc);
-            HBITMAP bufferBitmap = CreateCompatibleBitmap(ps.hdc,
-                clientRect.right, clientRect.bottom);
-            HGDIOBJ previousBitmap = bufferDc != nullptr && bufferBitmap != nullptr
-                ? SelectObject(bufferDc, bufferBitmap) : nullptr;
-            const bool useBuffer = bufferDc != nullptr && bufferBitmap != nullptr
-                && previousBitmap != nullptr && previousBitmap != HGDI_ERROR;
-            HDC paintDc = useBuffer ? bufferDc : ps.hdc;
-
-            Gdiplus::Graphics graphics(paintDc);
-            DrawStudioContent(graphics, clientRect);
-            DrawCaptionButtons(graphics, hWnd, clientRect.right);
-            if (useBuffer)
+            if (g_mainBufferDc == nullptr || g_mainBufferWidth != clientRect.right
+                || g_mainBufferHeight != clientRect.bottom)
             {
-                graphics.Flush(Gdiplus::FlushIntentionSync);
-                BitBlt(ps.hdc, 0, 0, clientRect.right, clientRect.bottom,
-                    bufferDc, 0, 0, SRCCOPY);
-                SelectObject(bufferDc, previousBitmap);
+                if (g_mainBufferDc != nullptr)
+                {
+                    if (g_previousMainBitmap != nullptr)
+                    {
+                        SelectObject(g_mainBufferDc, g_previousMainBitmap);
+                    }
+                    DeleteDC(g_mainBufferDc);
+                    g_mainBufferDc = nullptr;
+                    g_previousMainBitmap = nullptr;
+                }
+                if (g_mainBufferBitmap != nullptr)
+                {
+                    DeleteObject(g_mainBufferBitmap);
+                    g_mainBufferBitmap = nullptr;
+                }
+                g_mainBufferWidth = 0;
+                g_mainBufferHeight = 0;
+                g_mainBufferDc = CreateCompatibleDC(ps.hdc);
+                if (g_mainBufferDc != nullptr)
+                {
+                    g_mainBufferBitmap = CreateCompatibleBitmap(ps.hdc,
+                        clientRect.right, clientRect.bottom);
+                    if (g_mainBufferBitmap != nullptr)
+                    {
+                        g_previousMainBitmap = SelectObject(g_mainBufferDc, g_mainBufferBitmap);
+                        g_mainBufferWidth = clientRect.right;
+                        g_mainBufferHeight = clientRect.bottom;
+                    }
+                }
             }
-            if (bufferBitmap != nullptr)
+            const bool useBuffer = g_mainBufferDc != nullptr
+                && g_mainBufferBitmap != nullptr && g_previousMainBitmap != nullptr
+                && g_previousMainBitmap != HGDI_ERROR;
+            HDC paintDc = useBuffer ? g_mainBufferDc : ps.hdc;
             {
-                DeleteObject(bufferBitmap);
-            }
-            if (bufferDc != nullptr)
-            {
-                DeleteDC(bufferDc);
+                Gdiplus::Graphics graphics(paintDc);
+                DrawStudioContent(graphics, clientRect);
+                DrawCaptionButtons(graphics, hWnd, clientRect.right);
+                if (useBuffer)
+                {
+                    graphics.Flush(Gdiplus::FlushIntentionSync);
+                    BitBlt(ps.hdc, 0, 0, clientRect.right, clientRect.bottom,
+                        g_mainBufferDc, 0, 0, SRCCOPY);
+                }
             }
             EndPaint(hWnd, &ps);
         }
@@ -3119,6 +3232,24 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         {
             delete g_closeSnapshot;
             g_closeSnapshot = nullptr;
+            g_backdropCache.reset();
+            if (g_mainBufferDc != nullptr)
+            {
+                if (g_previousMainBitmap != nullptr)
+                {
+                    SelectObject(g_mainBufferDc, g_previousMainBitmap);
+                }
+                DeleteDC(g_mainBufferDc);
+                g_mainBufferDc = nullptr;
+                g_previousMainBitmap = nullptr;
+            }
+            if (g_mainBufferBitmap != nullptr)
+            {
+                DeleteObject(g_mainBufferBitmap);
+                g_mainBufferBitmap = nullptr;
+            }
+            g_mainBufferWidth = 0;
+            g_mainBufferHeight = 0;
             g_mainWindow = nullptr;
             kjmgzs::DesktopHost::Instance().Shutdown();
             PostQuitMessage(0);
